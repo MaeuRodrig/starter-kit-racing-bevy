@@ -1,0 +1,48 @@
+[package]
+name = "starter_kit_racing"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "starter_kit_racing"
+path = "src/lib.rs"
+
+[[bin]]
+name = "starter_kit_racing"
+path = "src/main.rs"
+
+[features]
+default = ["avian"]
+avian = ["dep:avian3d"]
+rapier = ["dep:bevy_rapier3d"]
+
+[dependencies]
+# Bevy 0.20.1 as planned. The default feature set expands `3d` -> `default_platform`, which pulls
+# `wayland` (needs the `wayland-client` system library) and `bevy_gilrs` (needs `libudev`);
+# neither system library exists on the build host, so the same 3D surface is declared explicitly
+# below without them. Audio (`bevy_audio` + `vorbis` for the M7 `AudioPlugin`, custom streaming
+# synth source and OGG samples) is enabled; the M8 `gamepad`/`touch` input features are enabled
+# without the OS gamepad backend (`bevy_gilrs` stays off) and `wayland` comes back when the host
+# provides those libraries.
+bevy = { version = "0.20.1", default-features = false, features = [
+  "std",
+  "default_app",
+  "multi_threaded",
+  "bevy_winit",
+  "x11",
+  "bevy_window",
+  "3d_bevy_render",
+  "scene",
+  "picking",
+  "png",
+  "bevy_audio",
+  "vorbis",
+  "gamepad",
+  "touch",
+] }
+avian3d = { version = "0.8", optional = true }
+bevy_rapier3d = { version = "0.37", optional = true }
+# M8 map codec: serde derives on the track cell data and serde_json for the map JSON form.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
