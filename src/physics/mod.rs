@@ -1,65 +1,69 @@
-//! Engine-facing physics contract.
+//! Engine-facing physics contract (v2, plain data).
 //!
 //! This module names no engine crate and exposes no engine type: game code depends on the
-//! plain-data vocabulary below and on the service functions re-exported from the one backend
-//! selected at compile time by a Cargo feature (`docs/bevy-port-plan.md` §3.0 DIP, §3.2).
+//! plain-data vocabulary below and on the [`PhysicsWorld`] service re-exported from the one
+//! backend selected at compile time by the `rapier` Cargo feature
+//! (`docs/macroquad-port-plan.md` §2.4, §3.2, §4 R1).
 //!
-//! # Contract services (identical observable behaviour for every backend — LSP)
+//! # Contract services (`rapier` backend)
 //!
-//! Every backend implements these functions with the same observable behaviour and re-exports
-//! them through this module; game code never sees which engine is linked.
+//! - [`PhysicsWorld::new`] / [`Default`] — creates an empty world (rapier default gravity
+//!   `(0, -9.81, 0)`).
+//! - [`PhysicsWorld::set_gravity`] — sets the world gravity vector used by the integrator.
+//! - [`PhysicsWorld::step`] — advances the simulation by one fixed step of `dt` seconds.
+//! - [`PhysicsWorld::spawn_body`] — spawns a dynamic body described by [`BodyConfig`] at the
+//!   world origin at rest and returns its [`BodyHandle`].
+//! - [`PhysicsWorld::spawn_static_cuboid`] — spawns an immovable box collider with the given
+//!   half extents at the origin and returns its [`BodyHandle`].
+//! - [`PhysicsWorld::remove_body`] — retires a body and removes it (and its collider) from the
+//!   world. Its handle is never reused; queued [`ImpactEvent`]s naming it are dropped, and later
+//!   operations on the retired or an unknown handle are no-ops (`body_transform` reads
+//!   [`Transform::IDENTITY`], `read_velocity` reads [`VelocitySnapshot::default`]). Removing an
+//!   already-retired or unknown handle is a no-op.
+//! - [`PhysicsWorld::set_body_position`] — moves a body to a world position, preserving velocity.
+//! - [`PhysicsWorld::set_body_rotation`] — sets a body's world orientation, preserving velocity.
+//! - [`PhysicsWorld::read_velocity`] — reads the body's linear and angular velocity as plain data.
+//! - [`PhysicsWorld::write_angular_velocity`] — overwrites the body's angular velocity.
+//! - [`PhysicsWorld::write_linear_velocity`] — overwrites the body's linear velocity.
+//! - [`PhysicsWorld::apply_force`] / [`PhysicsWorld::apply_force_at_point`] — applies a force
+//!   (and, for the at-point form, its torque) for the current fixed step only; the backend
+//!   clears it at the end of the step.
+//! - [`PhysicsWorld::probe_ray`] — casts a ray from `origin` along the normalized `dir` for at
+//!   most `max_distance` metres, ignoring the `exclude` body and its collider, and returns the
+//!   first [`GroundHit`]. `Dir3` is replaced by a normalized [`Vec3`] across the port. Scene
+//!   queries observe bodies and colliders spawned through the contract after one fixed step (a
+//!   backend may make them visible earlier, never later), so callers probing freshly spawned
+//!   geometry outside a fixed step must step first; a body removed by
+//!   [`PhysicsWorld::remove_body`] leaves queries immediately.
+//! - [`PhysicsWorld::take_impacts`] — drains the queued [`ImpactEvent`]s, in the order their
+//!   contacts started, and returns them.
+//! - [`PhysicsWorld::body_transform`] — reads a body's world transform (translation and rotation
+//!   with unit scale) for presentation.
 //!
-//! - [`spawn_body`] — spawns a dynamic body described by [`BodyConfig`] at the world origin and
-//!   returns its entity. The body starts at rest.
-//! - [`spawn_static_cuboid`] — spawns an immovable box collider with the given half extents.
-//! - [`set_body_position`] — moves a body to a world position (start placement, respawn).
-//! - [`set_body_rotation`] — sets a body's world orientation (rotated walls, respawn orientation).
-//! - [`probe_ray`] — casts a ray from `origin` along `dir` for at most `max` metres, ignoring the
-//!   `exclude` entity, and returns the first [`GroundHit`]. Scene queries observe bodies and
-//!   colliders spawned through the contract once the backend has synchronized them: both backends
-//!   guarantee this after one fixed step, so callers probing freshly spawned geometry outside a
-//!   fixed step must step the app first (a backend may make them visible earlier, never later).
-//! - [`read_velocity`] — reads the body's linear and angular velocity as plain data.
-//! - [`write_angular_velocity`] — overwrites the body's angular velocity.
-//! - [`write_linear_velocity`] — overwrites the body's linear velocity (respawn, scripted runs).
-//! - [`apply_force`] / [`apply_force_at_point`] — applies a force for the current fixed step
-//!   (cleared by the backend after the step); the at-point form also applies the resulting torque.
-//! - [`take_impacts`] — drains [`ImpactQueue`] (filled by the backend from engine contact events)
-//!   and returns the impact events in the order they started.
-//! - [`mirror_transforms`] — copies a body's world [`Transform`] into the
-//!   [`VehicleVisualTransform`] of the visual target entity.
-//! - [`set_gravity`] — sets the world gravity vector used by the backend integrator.
+//! # Fixed-tick ordering
 //!
-//! Ordering: the backend registers `PhysicsBackendPlugin`, which runs the simulation in Bevy's
-//! fixed timestep. Systems in [`PhysicsStepSet::PreStep`] (added to `FixedUpdate`, where the
-//! driving controllers live) run before the simulation step of the same fixed frame.
+//! The world is stepped **once per fixed tick, after controllers have written velocities/forces
+//! and before [`PhysicsWorld::take_impacts`] is drained**: controllers run first, then
+//! `physics.step(FIXED_DT)`, then `take_impacts()`. The old scheduling hooks and wrapper types
+//! are removed with the move to explicit owned structs and this plain `PhysicsWorld` service.
 
-use bevy::prelude::*;
+use crate::math::Vec3;
 
-// Exactly one backend is linked per build: the guards below are the compile-time half of the
-// engine seam.
-#[cfg(not(any(feature = "avian", feature = "rapier")))]
-compile_error!(
-    "no physics backend selected: enable exactly one backend feature — the default `avian` or `rapier`"
-);
-
-#[cfg(all(feature = "avian", feature = "rapier"))]
-compile_error!(
-    "two physics backends selected: enable exactly one backend feature — the default `avian` or `rapier`, never both"
-);
-
-#[cfg(feature = "avian")]
-mod avian;
-#[cfg(feature = "avian")]
-pub use avian::*;
+// Exactly one backend is linked per build: this is the compile-time half of the engine seam.
+#[cfg(not(feature = "rapier"))]
+compile_error!("no physics backend selected: enable the default `rapier` backend feature");
 
 #[cfg(feature = "rapier")]
 mod rapier;
 #[cfg(feature = "rapier")]
-pub use rapier::*;
+pub use rapier::PhysicsWorld;
 
 /// Collision layer bit value carrying vehicles (Godot `collision_layer = 8`).
 pub const VEHICLE_LAYER: u32 = 8;
+
+/// Opaque, ordered handle identifying a body spawned through the contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BodyHandle(pub u32);
 
 /// Shape of a dynamic body. The backend is shape-agnostic: the controller picks the shape.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -86,7 +90,7 @@ pub struct BodyConfig {
     pub layer: u32,
 }
 
-/// Result of a [`probe_ray`] cast, in world space.
+/// Result of a [`PhysicsWorld::probe_ray`] cast, in world space.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GroundHit {
     pub point: Vec3,
@@ -103,18 +107,9 @@ pub struct GroundHit {
 /// reported), and `point` is the midpoint between the two body translations.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ImpactEvent {
-    pub body: Entity,
+    pub body: BodyHandle,
     pub relative_speed: f32,
     pub point: Vec3,
-}
-
-/// Backend-filled queue of [`ImpactEvent`]s, drained by [`take_impacts`].
-#[derive(Resource, Debug, Default)]
-pub struct ImpactQueue(pub Vec<ImpactEvent>);
-
-/// Drains the impact queue and returns the events in the order their contacts started.
-pub fn take_impacts(queue: &mut ImpactQueue) -> Vec<ImpactEvent> {
-    std::mem::take(&mut queue.0)
 }
 
 /// Linear and angular velocity of a body, as plain data.
@@ -122,21 +117,4 @@ pub fn take_impacts(queue: &mut ImpactQueue) -> Vec<ImpactEvent> {
 pub struct VelocitySnapshot {
     pub linear: Vec3,
     pub angular: Vec3,
-}
-
-/// Transform written by [`mirror_transforms`] and read by presentation systems.
-#[derive(Component, Debug, Clone, Copy, PartialEq)]
-pub struct VehicleVisualTransform(pub Transform);
-
-impl Default for VehicleVisualTransform {
-    fn default() -> Self {
-        Self(Transform::IDENTITY)
-    }
-}
-
-/// Fixed-step ordering hook: systems in `PhysicsStepSet::PreStep` run before the physics step.
-#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PhysicsStepSet {
-    /// Runs after input is sampled and before the backend simulates the step.
-    PreStep,
 }

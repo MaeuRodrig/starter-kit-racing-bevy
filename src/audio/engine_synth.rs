@@ -8,18 +8,13 @@
 //! rounding (JS computes in `f64` doubles before storing `Float32Array`s) and the `u32` wrapping
 //! LCG (JS `( seed * 1664525 + 1013904223 ) | 0`), which has bit-identical output.
 //!
-//! [`EngineSynth`] is the Bevy `Asset`/`Decodable` streaming source wrapper: its decoder reads the
-//! shared atomic [`EngineSynthParams`] (RPM/load) once per 128-sample block and renders the next
-//! block with `EngineCore`. It is the synth source that replaces the sample engine (plan §5 M7).
+//! [`EngineSynthVoice`] is the mixer voice that reads the shared atomic [`EngineSynthParams`]
+//! (RPM/load) once per 128-sample block and renders the next block with `EngineCore`. It is the
+//! synth voice that replaces the sample engine (plan §3.6, §4 R7).
 
 use std::f32::consts::{PI, TAU};
-use std::num::NonZero;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
-
-use bevy::audio::{ChannelCount, Decodable, Sample, SampleRate, Source};
-use bevy::prelude::{Asset, TypePath};
 
 use crate::config::Tuning;
 
@@ -290,11 +285,11 @@ const OUTPUT_LIMIT_SCALE: f32 = 0.9;
 /// JS whine crank multiple `2 * 12.6` (non-integer gear-mesh multiple).
 const WHINE_CRANK_MULTIPLE: f32 = 12.6;
 
-/// Sample rate of the streaming [`EngineSynth`] decoder (44.1 kHz, `EngineSynth.js` worklet default).
+/// Sample rate of the [`EngineSynthVoice`] stream (44.1 kHz, `EngineSynth.js` worklet default).
 pub const ENGINE_SYNTH_SAMPLE_RATE: u32 = 44_100;
 
-/// How many samples the decoder renders per parameter read (`AudioWorkletProcessor` 128-sample
-/// render quantum equivalent).
+/// How many samples the mixer voice renders per parameter read (`AudioWorkletProcessor`
+/// 128-sample render quantum equivalent).
 const DECODER_BLOCK_SIZE: usize = 128;
 
 /// Shared real-time control cell for the engine synth: RPM and load as atomic `f32` bits.
@@ -347,27 +342,29 @@ impl Default for EngineSynthParams {
     }
 }
 
-/// Bevy audio asset for the procedural engine synth: the streaming source that replaces the sample
-/// engine (plan §5 M7).
-///
-/// Holds the shared [`EngineSynthParams`] cell read by each decoder block. Register it with
-/// `App::add_audio_source::<EngineSynth>()` and play it through an `AudioPlayer`/`AudioSink`.
-#[derive(Asset, TypePath)]
+/// Plain handle for the procedural engine synth: holds the shared [`EngineSynthParams`] cell
+/// read by each mixer block and the sample rate it renders at (plan §3.6, §4 R7).
 pub struct EngineSynth {
-    /// Shared RPM/load cell, written by gameplay systems and read by the decoder.
+    /// Shared RPM/load cell, written by gameplay systems and read by the mixer voice.
     pub params: Arc<EngineSynthParams>,
     /// Sample rate of the emitted mono stream (typically [`ENGINE_SYNTH_SAMPLE_RATE`]).
     pub sample_rate: u32,
 }
 
 impl EngineSynth {
-    /// Creates a synth asset backed by `params` that renders at `sample_rate` (44 100 Hz default).
+    /// Creates a synth handle backed by `params` that renders at `sample_rate`.
     #[must_use]
     pub fn new(params: Arc<EngineSynthParams>, sample_rate: u32) -> Self {
         Self {
             params,
             sample_rate,
         }
+    }
+
+    /// Creates a fresh infinite mono mixer voice for this synth.
+    #[must_use]
+    pub fn voice(&self) -> EngineSynthVoice {
+        EngineSynthVoice::new(Arc::clone(&self.params), self.sample_rate)
     }
 }
 
@@ -380,19 +377,11 @@ impl Default for EngineSynth {
     }
 }
 
-impl Decodable for EngineSynth {
-    type Decoder = EngineSynthDecoder;
-
-    fn decoder(&self) -> Self::Decoder {
-        EngineSynthDecoder::new(Arc::clone(&self.params), self.sample_rate)
-    }
-}
-
-/// Infinite streaming decoder for [`EngineSynth`]: one mono `f32` sample per `next()`.
+/// Infinite mono mixer voice for the procedural engine synth: yields one `f32` sample per call.
 ///
 /// Reads the shared [`EngineSynthParams`] every [`DECODER_BLOCK_SIZE`] samples and renders the
-/// next block through [`EngineCore::render`]. `Send` so Bevy's audio thread can own it.
-pub struct EngineSynthDecoder {
+/// next block through [`EngineCore::render`].
+pub struct EngineSynthVoice {
     core: EngineCore,
     params: Arc<EngineSynthParams>,
     sample_rate: u32,
@@ -401,8 +390,10 @@ pub struct EngineSynthDecoder {
     block_len: usize,
 }
 
-impl EngineSynthDecoder {
-    fn new(params: Arc<EngineSynthParams>, sample_rate: u32) -> Self {
+impl EngineSynthVoice {
+    /// Creates a voice backed by `params` that renders at `sample_rate`.
+    #[must_use]
+    pub fn new(params: Arc<EngineSynthParams>, sample_rate: u32) -> Self {
         Self {
             core: EngineCore::new(sample_rate),
             params,
@@ -412,12 +403,15 @@ impl EngineSynthDecoder {
             block_len: 0,
         }
     }
-}
 
-impl Iterator for EngineSynthDecoder {
-    type Item = Sample;
+    /// Sample rate of this voice in Hz.
+    #[must_use]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate.max(1)
+    }
 
-    fn next(&mut self) -> Option<Self::Item> {
+    /// Returns the next mono sample, rendering the next 128-sample block on demand.
+    pub fn next_sample(&mut self) -> f32 {
         if self.block_pos >= self.block_len {
             let rpm = self.params.rpm();
             let load = self.params.load();
@@ -427,25 +421,7 @@ impl Iterator for EngineSynthDecoder {
         }
         let sample = self.block[self.block_pos];
         self.block_pos += 1;
-        Some(sample)
-    }
-}
-
-impl Source for EngineSynthDecoder {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-
-    fn channels(&self) -> ChannelCount {
-        ChannelCount::new(1).unwrap_or(NonZero::<u16>::MIN)
-    }
-
-    fn sample_rate(&self) -> SampleRate {
-        SampleRate::new(self.sample_rate.max(1)).unwrap_or(NonZero::<u32>::MIN)
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        None
+        sample
     }
 }
 

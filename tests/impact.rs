@@ -1,16 +1,13 @@
-//! Engine-free pure tests for M7 T5 `src/audio/impact.rs`, the faithful Rust port of
-//! `origin/kit-Racing-js/js/ImpactSound.js` (S1, S2, S3, S6, S7): deterministic LCG fills,
-//! buffer length, peak normalisation, hardness sets, set selection, the procedural
-//! `ImpactSynth` decoder and the seeded variation bank.
+//! Headless pure DSP tests for the impact synth (plan §3.6, §4 R7): deterministic LCG fills,
+//! buffer length, peak normalisation, hardness sets, set selection and the seeded variation bank.
+//! The mixer-voice one-shot assertions live in `tests/audio.rs`; this file stays device- and
+//! framework-free.
 
 use std::sync::Arc;
 
-use bevy::audio::{Decodable, Source};
-use bevy::prelude::*;
-
 use starter_kit_racing::audio::impact::{
-    IMPACT_SAMPLE_RATE, ImpactSoundMode, ImpactSynth, create_impact_buffer, fill_impact,
-    impact_buffer_len, impact_set_index, spawn_impact_assets,
+    IMPACT_SAMPLE_RATE, ImpactSoundMode, ImpactSynth, ImpactSynthBank, create_impact_buffer,
+    fill_impact, impact_buffer_len, impact_set_index,
 };
 use starter_kit_racing::config::Tuning;
 
@@ -158,53 +155,37 @@ fn impact_set_index_switches_at_hard_velocity_with_strict_boundary() {
 }
 
 #[test]
-fn impact_synth_decoder_streams_stored_samples_and_terminates() {
+fn impact_synth_holds_the_rendered_buffer_as_a_finite_mono_source() {
     let tuning = Tuning::default();
-    let samples: Arc<[f32]> = Arc::from(create_impact_buffer(
-        IMPACT_SAMPLE_RATE,
-        2,
-        tuning.impact_hardness_soft,
-        &tuning,
-    ));
-    let asset = ImpactSynth {
-        samples: Arc::clone(&samples),
-        sample_rate: IMPACT_SAMPLE_RATE,
-    };
+    let rendered =
+        create_impact_buffer(IMPACT_SAMPLE_RATE, 2, tuning.impact_hardness_soft, &tuning);
+    let synth = ImpactSynth::new(rendered.clone(), IMPACT_SAMPLE_RATE);
 
-    let mut decoder = asset.decoder();
-    assert!(
-        decoder.current_span_len().is_none(),
-        "finite source has no span"
-    );
-    assert_eq!(decoder.channels().get(), 1, "mono source");
+    assert_eq!(synth.sample_rate, IMPACT_SAMPLE_RATE, "44 100 Hz source");
     assert_eq!(
-        decoder.sample_rate().get(),
-        IMPACT_SAMPLE_RATE,
-        "44 100 Hz source"
-    );
-    let total = decoder.total_duration().expect("finite total duration");
-    let expected_secs = samples.len() as f64 / IMPACT_SAMPLE_RATE as f64;
-    assert!(
-        (total.as_secs_f64() - expected_secs).abs() < 1e-9,
-        "total duration {total:?} matches {expected_secs} s"
-    );
-
-    let collected: Vec<f32> = decoder.by_ref().collect();
-    assert_eq!(
-        collected.len(),
-        samples.len(),
-        "decoder yields the whole buffer"
+        synth.samples.len(),
+        rendered.len(),
+        "synth carries the whole rendered buffer"
     );
     assert_eq!(
-        collected,
-        &samples[..],
-        "decoder samples equal the stored buffer"
+        &synth.samples[..],
+        &rendered[..],
+        "synth samples equal the rendered buffer"
     );
     assert!(
-        collected.iter().all(|sample| sample.is_finite()),
-        "decoded samples are finite"
+        synth.samples.iter().all(|sample| sample.is_finite()),
+        "stored samples are finite"
     );
-    assert_eq!(decoder.next(), None, "iterator terminates after the buffer");
+    let cloned = synth.clone();
+    assert!(
+        Arc::ptr_eq(&cloned.samples, &synth.samples),
+        "clone shares the sample storage without copying"
+    );
+    let expected_secs = rendered.len() as f32 / IMPACT_SAMPLE_RATE as f32;
+    assert!(
+        (synth.duration_seconds() - expected_secs).abs() < 1e-5,
+        "duration matches the stored sample count"
+    );
 }
 
 #[test]
@@ -216,25 +197,19 @@ fn impact_synth_bank_renders_seeded_variations_and_picks_deterministically() {
         "Godot `impact.ogg` sample mode is the default"
     );
 
-    let mut app = App::new();
-    app.insert_resource(Assets::<ImpactSynth>::default());
-    let mut bank = spawn_impact_assets(app.world_mut(), &tuning);
+    let mut bank = ImpactSynthBank::new(&tuning);
 
     let variations = tuning.impact_variations;
     assert_eq!(variations, 3, "default Tuning has three variations per set");
     assert_eq!(
-        bank.handles.len(),
+        bank.buffers.len(),
         2 * variations,
         "two hardness sets times variations"
     );
     assert_eq!(bank.next_variation, 0, "bank starts at the first variation");
 
-    let assets = app.world().resource::<Assets<ImpactSynth>>();
     for index in 0..variations {
         let soft_seed = (index + 1) as u32;
-        let soft_asset = assets
-            .get(&bank.handles[index])
-            .expect("soft variation asset is registered");
         let expected_soft = create_impact_buffer(
             IMPACT_SAMPLE_RATE,
             soft_seed,
@@ -242,17 +217,14 @@ fn impact_synth_bank_renders_seeded_variations_and_picks_deterministically() {
             &tuning,
         );
         assert_eq!(
-            &soft_asset.samples[..],
+            &bank.buffers[index].samples[..],
             &expected_soft[..],
             "soft variation {index} uses seed {soft_seed} and soft hardness"
         );
-        assert_eq!(soft_asset.sample_rate, IMPACT_SAMPLE_RATE);
+        assert_eq!(bank.buffers[index].sample_rate, IMPACT_SAMPLE_RATE);
 
         let hard_index = variations + index;
         let hard_seed = (variations + index + 1) as u32;
-        let hard_asset = assets
-            .get(&bank.handles[hard_index])
-            .expect("hard variation asset is registered");
         let expected_hard = create_impact_buffer(
             IMPACT_SAMPLE_RATE,
             hard_seed,
@@ -260,41 +232,50 @@ fn impact_synth_bank_renders_seeded_variations_and_picks_deterministically() {
             &tuning,
         );
         assert_eq!(
-            &hard_asset.samples[..],
+            &bank.buffers[hard_index].samples[..],
             &expected_hard[..],
             "hard variation {index} uses seed {hard_seed} and hard hardness"
         );
-        assert_eq!(hard_asset.sample_rate, IMPACT_SAMPLE_RATE);
+        assert_eq!(bank.buffers[hard_index].sample_rate, IMPACT_SAMPLE_RATE);
     }
 
     // Soft picks walk variations 0, 1, 2, then wrap to 0.
-    let soft_picks: Vec<_> = (0..3).map(|_| bank.handle_for(1.0, &tuning)).collect();
+    let soft_picks: Vec<usize> = (0..3)
+        .map(|_| {
+            let picked = bank.pick(1.0, &tuning).expect("soft variation exists");
+            bank.buffers
+                .iter()
+                .position(|buffer| Arc::ptr_eq(&buffer.samples, &picked.samples))
+                .expect("picked buffer comes from the bank")
+        })
+        .collect();
     assert_eq!(
         soft_picks,
-        vec![
-            bank.handles[0].clone(),
-            bank.handles[1].clone(),
-            bank.handles[2].clone()
-        ],
+        vec![0, 1, 2],
         "soft speeds cycle the soft variations in order"
     );
     assert_eq!(bank.next_variation, 3, "one increment per pick");
 
     // Hard picks continue the variation counter: indices 3, 4, 5, then wrap.
-    let hard_picks: Vec<_> = (0..3).map(|_| bank.handle_for(2.5, &tuning)).collect();
+    let hard_picks: Vec<usize> = (0..3)
+        .map(|_| {
+            let picked = bank.pick(2.5, &tuning).expect("hard variation exists");
+            bank.buffers
+                .iter()
+                .position(|buffer| Arc::ptr_eq(&buffer.samples, &picked.samples))
+                .expect("picked buffer comes from the bank")
+        })
+        .collect();
     assert_eq!(
         hard_picks,
-        vec![
-            bank.handles[3].clone(),
-            bank.handles[4].clone(),
-            bank.handles[5].clone()
-        ],
+        vec![3, 4, 5],
         "hard speeds cycle the hard variations in order"
     );
     assert_eq!(bank.next_variation, 6, "one increment per pick");
-    assert_eq!(
-        bank.handle_for(1.0, &tuning),
-        bank.handles[0],
+
+    let wrapped = bank.pick(1.0, &tuning).expect("wrapped soft variation");
+    assert!(
+        Arc::ptr_eq(&wrapped.samples, &bank.buffers[0].samples),
         "variation counter wraps modulo impact_variations"
     );
     assert_eq!(bank.next_variation, 7);

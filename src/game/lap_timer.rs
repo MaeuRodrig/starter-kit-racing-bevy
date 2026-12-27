@@ -1,19 +1,17 @@
 //! Lap/best timing with JS parity (`origin/kit-Racing-js/js/LapTimer.js`, plan M8 S6).
 //!
-//! The JS timer reads/writes `localStorage`; the Bevy port stores the value text in a file named
-//! after the same storage key inside a caller-provided directory. No DOM HUD exists in the port
-//! (bevy_ui text is outside the enabled feature set).
+//! The JS timer reads/writes `localStorage`; this port stores the value text in a file named
+//! after the same storage key inside a caller-provided directory. The port has no DOM HUD yet.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use bevy::prelude::*;
-
-use crate::input::TouchStick;
+use crate::game::Game;
+use crate::math::Vec3;
 use crate::track::cells::{CELL_SIZE, TrackCell, TrackCellKind};
-use crate::vehicle::{VehicleBody, VehicleInput};
+use crate::vehicle::VehicleInput;
 
 /// Formatting fallback for `formatTime(null)` / no best lap.
 pub const DEFAULT_LAP_TIME: &str = "0:00.00";
@@ -84,8 +82,8 @@ pub fn has_input(input: &VehicleInput, touch_active: bool) -> bool {
     touch_active || input.steer.abs() > INPUT_THRESHOLD || input.throttle.abs() > INPUT_THRESHOLD
 }
 
-/// Lap/best timing resource, a port of JS `LapTimer`.
-#[derive(Resource, Debug, Clone, PartialEq)]
+/// Lap/best timing state, a port of JS `LapTimer`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct LapTimer {
     /// Storage key (`racing.bestLap.<trackId>`).
     pub storage_key: String,
@@ -215,19 +213,11 @@ impl LapTimer {
     }
 }
 
-/// Bevy system: drives the `LapTimer` resource from the first `VehicleBody` transform, `Time`
-/// delta, the current `VehicleInput` and the touch stick (JS `main.js:282` includes
-/// `touchActive` in `hasInput`).
-pub fn update_lap_timer(
-    time: Res<Time>,
-    input: Res<VehicleInput>,
-    touch: Res<TouchStick>,
-    body: Query<&Transform, With<VehicleBody>>,
-    mut lap_timer: ResMut<LapTimer>,
-) {
-    let Some(transform) = body.iter().next() else {
-        return;
-    };
-    let active = has_input(&input, touch.active());
-    lap_timer.update(time.delta_secs(), transform.translation, active);
+/// Plain fixed-step update: drives `game.lap_timer` from the vehicle body's world position,
+/// `dt`, the current `VehicleInput` and the touch stick (JS `main.js:282` includes `touchActive`
+/// in `hasInput`).
+pub fn update_lap_timer(game: &mut Game, dt: f32) {
+    let position = game.physics.body_transform(game.body).translation;
+    let active = has_input(&game.input, game.touch_stick.active());
+    game.lap_timer.update(dt, position, active);
 }

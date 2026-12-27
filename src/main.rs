@@ -1,180 +1,208 @@
-//! App wiring only: plugins, resources, schedule ordering (plan §3.1).
-//!
-//! M0 boot scene: a 1280×720 window on a grey 60×60 ground plane with one sphere vehicle and
-//! its ground ray. M1 adds the track: GLB cell visuals, static wall boxes per cell kind, the 3
-//! static NPC trucks and the Godot vehicle spawn point.
+//! Real macroquad shell: loads the parsed model library and GPU assets, builds the track
+//! (16 cell visuals, 86 colliders, 3 NPC trucks, 60×60 ground) and the game, then runs the fixed
+//! 60 Hz tick (R4) with interpolation for the follow camera and `draw_mesh` rendering.
 
-use bevy::audio::{AddAudioSource, SpatialListener};
-use bevy::prelude::*;
-use bevy::window::WindowResolution;
-
-use starter_kit_racing::audio::engine_synth::EngineSynth;
-use starter_kit_racing::audio::impact::{ImpactSoundMode, ImpactSynth};
-use starter_kit_racing::audio::{self, EngineSoundMode, VehicleAudioPlugin};
+use macroquad::prelude::*;
+use starter_kit_racing::audio::output::AudioOutput;
 use starter_kit_racing::camera;
 use starter_kit_racing::config::Tuning;
-use starter_kit_racing::effects::{drift_marks, smoke};
-use starter_kit_racing::game::lap_timer::{self, LapTimer};
-use starter_kit_racing::input::{self, TouchStick};
-use starter_kit_racing::physics::{self, PhysicsBackendPlugin, PhysicsStepSet};
-use starter_kit_racing::scene_assets::AssetHandles;
-use starter_kit_racing::track;
-use starter_kit_racing::vehicle::respawn::{RespawnPoint, respawn_step};
-use starter_kit_racing::vehicle::touch;
-use starter_kit_racing::vehicle::variant::{self, VehicleVariant};
-use starter_kit_racing::vehicle::{
-    ControllerStyle, VehicleInput, arcade, controller, suspension, visuals,
+use starter_kit_racing::effects::{self, smoke};
+use starter_kit_racing::game::{self, Game};
+use starter_kit_racing::gfx::assets::{ModelLibrary, assets_dir};
+use starter_kit_racing::gfx::gpu::{self, Assets};
+use starter_kit_racing::gfx::mesh::{
+    DRAW_CALL_INDEX_CAPACITY, DRAW_CALL_VERTEX_CAPACITY, ground_plane_mesh,
 };
+use starter_kit_racing::gfx::shader;
+use starter_kit_racing::input;
+use starter_kit_racing::math::Transform;
+use starter_kit_racing::track;
+use starter_kit_racing::vehicle::ControllerStyle;
+use starter_kit_racing::vehicle::controller;
+use starter_kit_racing::vehicle::touch;
+use starter_kit_racing::vehicle::visuals;
 
-const WINDOW_WIDTH: u32 = 1280;
-const WINDOW_HEIGHT: u32 = 720;
-
-/// 60×60 ground plane (half extents), top face at `GROUND_SURFACE_Y`.
-const GROUND_HALF_EXTENTS: Vec3 = Vec3::new(30.0, 0.5, 30.0);
-const GROUND_SURFACE_Y: f32 = 0.0;
-
-fn main() {
-    let tuning = Tuning::default();
-
-    App::new()
-        .add_plugins((
-            DefaultPlugins.set(WindowPlugin {
-                primary_window: Some(Window {
-                    title: "Starter Kit Racing".into(),
-                    resolution: WindowResolution::new(WINDOW_WIDTH, WINDOW_HEIGHT),
-                    ..default()
-                }),
-                ..default()
-            }),
-            PhysicsBackendPlugin,
-        ))
-        .add_audio_source::<EngineSynth>()
-        .add_audio_source::<ImpactSynth>()
-        .add_plugins(VehicleAudioPlugin)
-        .insert_resource(tuning)
-        .insert_resource(Time::<Fixed>::from_hz(tuning.fixed_hz))
-        .insert_resource(ControllerStyle::Arcade)
-        .insert_resource(EngineSoundMode::Sample)
-        .init_resource::<ImpactSoundMode>()
-        .insert_resource(RespawnPoint(track::VEHICLE_SPAWN))
-        .init_resource::<VehicleInput>()
-        .init_resource::<TouchStick>()
-        .insert_resource(LapTimer::new(
-            track::cells::default_track(),
-            "",
-            lap_timer::default_storage_dir(),
-        ))
-        .add_systems(Startup, setup_scene)
-        .add_systems(
-            Update,
-            (
-                (
-                    input::sample_keyboard,
-                    input::sample_gamepad,
-                    input::update_touch_stick,
-                    touch::apply_touch_auto_gas,
-                    visuals::place_vehicle_model,
-                    visuals::sync_vehicle_model,
-                    visuals::attach_vehicle_markers,
-                    variant::motorcycle_lean,
-                    visuals::tilt_body,
-                    variant::fork_yaw,
-                    visuals::spin_wheels,
-                )
-                    .chain(),
-                camera::follow_vehicle.after(visuals::place_vehicle_model),
-                smoke::update_smoke.after(visuals::spin_wheels),
-                drift_marks::update_drift_marks.after(visuals::spin_wheels),
-                audio::spawn_impact_sounds.after(audio::collect_impact_sounds),
-                audio::sync_sample_engine_sink.after(audio::update_engine_audio),
-                audio::sync_skid_sink.after(audio::update_engine_audio),
-                audio::sync_synth_sink.after(audio::update_engine_audio),
-                audio::sync_synth_params.after(audio::update_engine_audio),
-                lap_timer::update_lap_timer.after(touch::apply_touch_auto_gas),
-            ),
-        )
-        .add_systems(
-            FixedUpdate,
-            (
-                controller::apply_style_switch.before(PhysicsStepSet::PreStep),
-                arcade::drive
-                    .in_set(PhysicsStepSet::PreStep)
-                    .run_if(resource_equals(ControllerStyle::Arcade)),
-                suspension::drive
-                    .in_set(PhysicsStepSet::PreStep)
-                    .run_if(resource_equals(ControllerStyle::Suspension)),
-                respawn_step.after(PhysicsStepSet::PreStep),
-            ),
-        )
-        .run();
+fn window_conf() -> Conf {
+    Conf {
+        window_title: "Starter Kit Racing".to_owned(),
+        window_width: 1280,
+        window_height: 720,
+        high_dpi: true,
+        ..Default::default()
+    }
 }
 
-/// Spawns camera, light, the grey ground plane and the vehicle body with its truck model.
-fn setup_scene(world: &mut World) {
-    let tuning = *world.resource::<Tuning>();
-    physics::set_gravity(world, Vec3::new(0.0, -tuning.gravity, 0.0));
-
-    // M4: the Godot `View` + `Camera` follow rig (view.gd), replacing the M0 static camera.
-    // M7: the camera is also the spatial audio listener.
-    let camera = camera::spawn_follow_camera(world, &tuning);
-    world
-        .entity_mut(camera)
-        .insert((SpatialListener::default(), audio::AudioListener));
-    world.spawn((
-        DirectionalLight::default(),
-        Transform::from_xyz(4.0, 8.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
-    ));
-
-    let grey = Color::srgb(0.5, 0.5, 0.5);
-    let ground_material = world
-        .resource_mut::<Assets<StandardMaterial>>()
-        .add(StandardMaterial {
-            base_color: grey,
-            perceptual_roughness: 0.9,
-            ..default()
-        });
-    let ground_mesh = world.resource_mut::<Assets<Mesh>>().add(Cuboid::new(
-        GROUND_HALF_EXTENTS.x * 2.0,
-        GROUND_HALF_EXTENTS.y * 2.0,
-        GROUND_HALF_EXTENTS.z * 2.0,
-    ));
-
-    let ground = physics::spawn_static_cuboid(
-        world,
-        GROUND_HALF_EXTENTS,
-        tuning.ground_friction,
-        tuning.ground_restitution,
+#[macroquad::main(window_conf)]
+async fn main() {
+    // Pin macroquad's per-draw-call geometry capacity to the same constants the mesh chunker
+    // targets, so no `draw_mesh` call ever reaches the clamp threshold and drops triangles.
+    macroquad::window::gl_set_drawcall_buffer_capacity(
+        DRAW_CALL_VERTEX_CAPACITY,
+        DRAW_CALL_INDEX_CAPACITY,
     );
-    physics::set_body_position(
-        world,
-        ground,
-        Vec3::new(0.0, GROUND_SURFACE_Y - GROUND_HALF_EXTENTS.y, 0.0),
+    let assets_root = assets_dir();
+    let library = match ModelLibrary::load(&assets_root) {
+        Ok(library) => library,
+        Err(error) => {
+            eprintln!("model parse failed: {error}");
+            return;
+        }
+    };
+
+    let mut game = Game::new(Tuning::default());
+    track::spawn_ground_plane(&mut game);
+    track::setup_track(&mut game, &library);
+    let variant = game.visual.variant;
+    if let Some(model) = library.model(variant.model_name()) {
+        let tuning = game.tuning;
+        visuals::attach_model_nodes(&mut game.visual, model, &tuning);
+    }
+
+    let assets = match Assets::load(&assets_root, &library) {
+        Ok(assets) => assets,
+        Err(error) => {
+            eprintln!("GPU asset upload failed: {error}");
+            return;
+        }
+    };
+    let ground_data = ground_plane_mesh(track::GROUND_HALF_EXTENTS, [0.5, 0.5, 0.5, 1.0]);
+    let ground_chunks = match gpu::upload_mesh_chunks(&ground_data, None) {
+        Ok(chunks) => chunks,
+        Err(error) => {
+            eprintln!("ground mesh upload failed: {error}");
+            return;
+        }
+    };
+    let ground_transform = Transform::from_xyz(
+        0.0,
+        track::GROUND_SURFACE_Y - track::GROUND_HALF_EXTENTS.y,
+        0.0,
     );
-    world
-        .entity_mut(ground)
-        .insert((Mesh3d(ground_mesh), MeshMaterial3d(ground_material)));
 
-    // M1: load the copied Godot assets and spawn the default 16-cell track, its static wall
-    // boxes and the 3 static NPC trucks.
-    let handles = AssetHandles::load(world.resource::<AssetServer>());
-    world.insert_resource(handles.clone());
-    track::spawn_track(world, &handles);
+    if let Err(error) = game.audio.load_samples(&assets_root) {
+        eprintln!("audio sample load failed: {error}");
+    }
+    let _audio_output = match AudioOutput::open(game.audio.clone()) {
+        Ok(output) => Some(output),
+        Err(error) => {
+            eprintln!("audio output unavailable: {error}");
+            None
+        }
+    };
 
-    // The style resource picks the body shape (arcade sphere, suspension chassis cuboid); the
-    // runtime style switch rebuilds the body through the same helper. The truck visual is the
-    // GLB model root, placed by `visuals` from the body pose.
-    let style = *world.resource::<ControllerStyle>();
-    controller::spawn_vehicle_body(world, style, track::VEHICLE_SPAWN);
-    let model_root = variant::spawn_vehicle_model(world, &handles, VehicleVariant::Truck);
-    let _ = audio::spawn_vehicle_audio(world, &handles, model_root);
+    let mut gamepad = match input::GamepadInput::open() {
+        Ok(gamepad) => gamepad,
+        Err(error) => {
+            eprintln!("gamepad unavailable: {error}");
+            input::GamepadInput::disabled()
+        }
+    };
 
-    // M7 T5: render the procedural impact bank (2 hardness sets x seeded variations).
-    let impact_bank = audio::impact::spawn_impact_assets(world, &tuning);
-    world.insert_resource(impact_bank);
+    let fixed_dt = game.fixed_dt();
+    let mut accumulator = 0.0_f32;
+    let mut ribbon_chunks: Vec<macroquad::models::Mesh> = Vec::new();
+    loop {
+        // Once-per-frame devices: gilrs events/state, macroquad touches and edge style switch.
+        gamepad.poll();
+        let gamepad_style_switch = gamepad.take_style_switch();
+        let touch_style_switch = input::sample_touches(&mut game.touch_stick);
+        // Runtime controller-style switch: Tab, gamepad Start or a two-finger touch.
+        if input::style_switch_pressed() || gamepad_style_switch || touch_style_switch {
+            let next = match game.controller_style {
+                ControllerStyle::Arcade => ControllerStyle::Suspension,
+                ControllerStyle::Suspension => ControllerStyle::Arcade,
+            };
+            controller::switch_controller_style(&mut game, next);
+        }
+        let frame_dt = get_frame_time().min(0.1);
+        accumulator += frame_dt;
+        while accumulator >= fixed_dt {
+            // Per-tick input sample (L1 rule): keyboard, then active gamepad axes overwrite only
+            // the axes they drive; touch auto-gas overwrites when the stick has a direction.
+            let keyboard = input::sample_keyboard();
+            let pads = gamepad.pads();
+            game.input = input::fold_gamepad(keyboard, &pads);
+            touch::apply_touch_auto_gas(&mut game);
+            // Controller drive → physics step → impacts → respawn → lap timer inside
+            // `game::fixed_tick`.
+            let impacts = game::fixed_tick(&mut game);
+            game.audio.on_impacts(&impacts, game.body);
+            accumulator -= fixed_dt;
+        }
+        let alpha = accumulator / fixed_dt;
+        let render_tf = game.render_transform(alpha);
+        visuals::update(&mut game, frame_dt);
+        effects::update(&mut game, &render_tf, frame_dt);
+        let vehicle_root = game.visual.root_transform(render_tf);
+        camera::follow(
+            &mut game.camera,
+            render_tf.translation,
+            game.vehicle_state.speed,
+            frame_dt,
+            &game.tuning,
+        );
+        let camera_transform = camera::rig_transform(&game.camera, &game.tuning);
+        let lean = game.visual.body_lean();
+        game.audio.mix_update(
+            &camera_transform,
+            &render_tf,
+            &game.vehicle_state,
+            &game.input,
+            lean,
+            frame_dt,
+        );
 
-    // M6: the pooled smoke sprites share the smoke sprite texture loaded with the assets.
-    smoke::spawn_smoke_pool(world, handles.smoke.clone());
+        if game.effects.drift_marks.take_dirty() {
+            let ribbon_mesh = game.effects.drift_marks.mesh_data();
+            ribbon_chunks = if ribbon_mesh.positions.is_empty() {
+                Vec::new()
+            } else {
+                match gpu::upload_mesh_chunks(&ribbon_mesh, None) {
+                    Ok(chunks) => chunks,
+                    Err(error) => {
+                        eprintln!("drift ribbon upload failed: {error}");
+                        Vec::new()
+                    }
+                }
+            };
+        }
+        let smoke_chunks = smoke::smoke_quad_mesh(&game.effects.smoke, camera_transform.rotation)
+            .map(
+                |mesh| match gpu::upload_mesh_chunks(&mesh, Some(assets.smoke.clone())) {
+                    Ok(chunks) => chunks,
+                    Err(error) => {
+                        eprintln!("smoke mesh upload failed: {error}");
+                        Vec::new()
+                    }
+                },
+            );
 
-    // M6: the persistent drift-marks ribbon (one mesh + material asset, ring-buffered segments).
-    drift_marks::spawn_drift_marks(world);
+        clear_background(shader::background_color());
+        set_camera(&camera::camera_3d(&game.camera, &game.tuning));
+        gl_use_material(&assets.materials.lit);
+        assets.materials.apply_lighting();
+        gpu::draw_mesh_chunks(&ground_chunks, &ground_transform);
+        for visual in &game.track.visuals {
+            assets.draw_model(visual.model, &visual.transform);
+        }
+        for truck in &game.npc_trucks {
+            assets.draw_model(truck.model, &truck.transform);
+        }
+        assets.draw_model_with_overrides(
+            game.visual.variant.model_name(),
+            &vehicle_root,
+            &game.visual.node_overrides(),
+        );
+        gl_use_material(&assets.materials.unlit);
+        if !ribbon_chunks.is_empty() {
+            gpu::draw_mesh_chunks(&ribbon_chunks, &Transform::IDENTITY);
+        }
+        if let Some(chunks) = &smoke_chunks {
+            gpu::draw_mesh_chunks(chunks, &Transform::IDENTITY);
+        }
+        gl_use_default_material();
+        set_default_camera();
+
+        next_frame().await
+    }
 }

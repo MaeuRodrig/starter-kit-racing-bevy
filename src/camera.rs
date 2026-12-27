@@ -1,23 +1,17 @@
-//! Follow camera: Godot `view.gd` parity (plan §5 M4, §4.1).
+//! Follow camera: Godot `view.gd` parity (plan §3.5, §4 R3).
 //!
 //! The view position eases toward the vehicle model position (`delta * 4`) and the camera
 //! distance along the view's `+Z` eases toward the speed remap (`clamp(|speed|, 0, 1)` → `10..20`
-//! at `delta * 0.5`). Reads `VehicleVisualTransform` and `VehicleState` only — no physics
-//! knowledge (plan §3.1); every number lives in `Tuning` (`src/config.rs`).
+//! at `delta * 0.5`). Every number lives in `Tuning` (`src/config.rs`); the macroquad `Camera3D`
+//! is rebuilt from the rig each frame.
 
-use bevy::math::EulerRot;
-use bevy::prelude::*;
+use macroquad::camera::Camera3D;
 
 use crate::config::Tuning;
-use crate::physics::VehicleVisualTransform;
-use crate::vehicle::{VehicleBody, VehicleState};
-
-/// Marker for the follow camera entity.
-#[derive(Component, Debug, Clone, Copy, Default)]
-pub struct FollowCamera;
+use crate::math::{EulerRot, Quat, Transform, Vec3};
 
 /// Camera rig state mirroring Godot's `View` node and its child `Camera.position.z`.
-#[derive(Component, Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CameraRig {
     /// World position of Godot's `View` node: eased toward the vehicle model position.
     pub view_position: Vec3,
@@ -83,55 +77,25 @@ pub fn rig_transform(rig: &CameraRig, tuning: &Tuning) -> Transform {
     camera_transform(rig.view_position, rig.distance, tuning)
 }
 
-/// Perspective projection of the Godot camera: fov 40°, far 60 (`main.tscn` `Camera`), near 0.05
-/// (Godot `Camera3D` default; the scene sets only fov and far).
-pub fn camera_projection(tuning: &Tuning) -> Projection {
-    Projection::Perspective(PerspectiveProjection {
-        fov: tuning.camera_fov_deg.to_radians(),
-        near: tuning.camera_near,
-        far: tuning.camera_far,
-        ..default()
-    })
-}
-
-/// Spawns the follow camera at the Godot scene placement: the `Camera3d` entity carrying the
-/// projection (fov 40°, near 0.05, far 60), the [`CameraRig`] state and its initial transform.
-pub fn spawn_follow_camera(world: &mut World, tuning: &Tuning) -> Entity {
-    let rig = CameraRig::new(tuning);
-    world
-        .spawn((
-            Camera3d::default(),
-            camera_projection(tuning),
-            rig_transform(&rig, tuning),
-            rig,
-            FollowCamera,
-        ))
-        .id()
-}
-
 /// Per-frame camera update: Godot `view.gd`'s two lerps. The view position eases toward the
-/// vehicle model position (`Tuning::camera_follow_rate`) and the camera distance eases toward
-/// the speed remap (`Tuning::camera_zoom_rate`), then the camera transform is rebuilt from the
-/// rig. Runs in `Update` after `visuals::place_vehicle_model` so it reads the frame's model
-/// transform; both controller styles write the same `VehicleState`, so it is controller-agnostic.
-pub fn follow_vehicle(
-    time: Res<Time>,
-    tuning: Res<Tuning>,
-    vehicle: Query<(&VehicleVisualTransform, &VehicleState), With<VehicleBody>>,
-    mut cameras: Query<(&mut CameraRig, &mut Transform), With<FollowCamera>>,
-) {
-    let Ok((model, state)) = vehicle.single() else {
-        return;
-    };
-    let delta = time.delta_secs();
-    for (mut rig, mut transform) in &mut cameras {
-        rig.view_position = follow_position(rig.view_position, model.0.translation, delta, &tuning);
-        rig.distance = zoom_distance(
-            rig.distance,
-            speed_distance(state.speed, &tuning),
-            delta,
-            &tuning,
-        );
-        *transform = rig_transform(&rig, &tuning);
+/// vehicle model position (`Tuning::camera_follow_rate`) and the camera distance eases toward the
+/// speed remap (`Tuning::camera_zoom_rate`).
+pub fn follow(rig: &mut CameraRig, model_position: Vec3, speed: f32, delta: f32, tuning: &Tuning) {
+    rig.view_position = follow_position(rig.view_position, model_position, delta, tuning);
+    rig.distance = zoom_distance(rig.distance, speed_distance(speed, tuning), delta, tuning);
+}
+
+/// Builds the macroquad perspective camera from the rig: position at the camera arm tip, looking
+/// at the view origin with the view basis' up axis, fovy 40° and far plane 60.
+pub fn camera_3d(rig: &CameraRig, tuning: &Tuning) -> Camera3D {
+    let transform = rig_transform(rig, tuning);
+    Camera3D {
+        position: transform.translation,
+        target: rig.view_position,
+        up: transform.rotation * Vec3::Y,
+        fovy: tuning.camera_fov_deg.to_radians(),
+        z_near: tuning.camera_near,
+        z_far: tuning.camera_far,
+        ..Default::default()
     }
 }

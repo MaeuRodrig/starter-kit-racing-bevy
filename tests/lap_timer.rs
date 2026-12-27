@@ -1,26 +1,24 @@
-//! Lap timer tests for plan milestone M8 (S1, S3, S6).
+//! Lap timer tests for plan milestone M8 (S1, S3, S6), ported to the R2 plain game model.
 //!
 //! Port of `origin/kit-Racing-js/js/LapTimer.js`: lap progression from visited cells and a finish
 //! line crossing, best-lap persistence (`racing.bestLap.<track_id>`, stored as the value text in a
-//! caller-provided directory), and the `update_lap_timer` system driven by the vehicle body pose
+//! caller-provided directory), and the `update_lap_timer` update driven by the vehicle body pose
 //! and `VehicleInput`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use bevy::prelude::*;
-use bevy::time::TimeUpdateStrategy;
-
+use starter_kit_racing::config::Tuning;
+use starter_kit_racing::game::Game;
 use starter_kit_racing::game::lap_timer::{
     DEFAULT_LAP_TIME, LapTimer, STORAGE_PREFIX, format_lap_time, load_best, save_best, storage_key,
     update_lap_timer,
 };
-use starter_kit_racing::input::TouchStick;
+use starter_kit_racing::math::Vec3;
 use starter_kit_racing::track::cells::{
     CELL_SIZE, TRACK_CELLS, TrackCell, TrackCellKind, TrackOrient,
 };
-use starter_kit_racing::vehicle::{VehicleBody, VehicleInput};
+use starter_kit_racing::vehicle::VehicleInput;
 
 /// Unique temporary directory removed when the test ends (only files this test created).
 struct TempDir {
@@ -350,53 +348,37 @@ fn slower_lap_keeps_best_and_faster_lap_updates_the_persisted_best() {
 }
 
 #[test]
-fn update_lap_timer_system_tracks_the_vehicle_body_and_persists() {
-    let dir = TempDir::new("system");
+fn update_lap_timer_tracks_the_vehicle_body_and_persists() {
+    let dir = TempDir::new("update");
     let mut timer = default_timer(dir.path());
     let before = before_line(&timer, 0.0, -1.0);
     let after = before_line(&timer, 0.0, 1.0);
-    // Pre-visit every required cell (the pure crossing rules are covered above); the system test
-    // pins the body Transform / VehicleInput / Time / LapTimer resource wiring.
+    // Pre-visit every required cell (the pure crossing rules are covered above); this test pins
+    // the body pose / VehicleInput / dt / LapTimer update wiring.
     timer.visited_cells = timer.required_cells.clone();
 
-    let mut app = App::new();
-    app.add_plugins(MinimalPlugins);
-    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
-        1.0 / 60.0,
-    )));
-    app.insert_resource(VehicleInput {
+    let mut game = Game::with_lap_timer(Tuning::default(), timer);
+    game.input = VehicleInput {
         throttle: 1.0,
         steer: 0.0,
-    });
-    app.insert_resource(TouchStick::default());
-    app.insert_resource(timer);
-    app.add_systems(Update, update_lap_timer);
-    app.finish();
-    app.update();
-
-    let body = app
-        .world_mut()
-        .spawn((VehicleBody, Transform::from_translation(before)))
-        .id();
-    app.update();
+    };
+    game.physics.set_body_position(game.body, before);
+    update_lap_timer(&mut game, 1.0 / 60.0);
     {
-        let timer = app.world().resource::<LapTimer>();
+        let timer = &game.lap_timer;
         assert!(timer.running, "non-zero VehicleInput starts the timer");
         assert!(
             timer.prev_forward_proj.is_some(),
-            "the first system tick records the forward projection"
+            "the first update tick records the forward projection"
         );
     }
-    app.world_mut()
-        .get_mut::<Transform>(body)
-        .expect("body transform")
-        .translation = after;
-    app.update();
+    game.physics.set_body_position(game.body, after);
+    update_lap_timer(&mut game, 1.0 / 60.0);
 
-    let timer = app.world().resource::<LapTimer>();
+    let timer = &game.lap_timer;
     assert_eq!(
         timer.lap, 2,
-        "the system completed a lap on the forward crossing"
+        "the update completed a lap on the forward crossing"
     );
     assert_eq!(timer.last_lap, timer.best_lap);
     assert!(
@@ -407,6 +389,6 @@ fn update_lap_timer_system_tracks_the_vehicle_body_and_persists() {
     assert_eq!(
         load_best(dir.path(), ""),
         timer.best_lap,
-        "the system persisted the completed lap best through the resource"
+        "the update persisted the completed lap best"
     );
 }

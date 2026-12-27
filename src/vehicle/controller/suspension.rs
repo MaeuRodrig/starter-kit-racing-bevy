@@ -1,14 +1,13 @@
 //! Realistic suspension controller: our own raycast suspension model (plan §4.2, §5 M5).
 //!
 //! The pure functions below hold every formula so they are testable without an engine
-//! (`tests/math.rs`). The fixed-step system that drives the chassis lives further down and calls
-//! the game-owned `physics::*` services only (plan §3.0 DIP).
-
-use bevy::prelude::*;
+//! (`tests/math.rs`). The plain update further down drives the chassis and calls the
+//! game-owned `physics::*` contract only (plan §3.0 DIP).
 
 use crate::config::Tuning;
-use crate::physics;
-use crate::vehicle::{GroundRay, VehicleBody, VehicleInput, VehicleState, model_basis};
+use crate::game::Game;
+use crate::math::{Quat, Vec3};
+use crate::vehicle::{VehicleState, model_basis};
 
 use super::align_up_step;
 
@@ -159,30 +158,14 @@ pub fn brake_force(
     -wheel_forward_speed.signum() * stop
 }
 
-/// Exclusive fixed-step system: one suspension step for the vehicle body.
-pub fn drive(world: &mut World) {
-    let tuning = *world.resource::<Tuning>();
-    let delta = world.resource::<Time<Fixed>>().delta_secs();
-    let input = *world.resource::<VehicleInput>();
-
-    let Some(body) = world
-        .query_filtered::<Entity, (
-            With<VehicleBody>,
-            With<VehicleState>,
-            With<GroundRay>,
-            With<Transform>,
-        )>()
-        .iter(world)
-        .next()
-    else {
-        return;
-    };
-    let Some(state) = world.get::<VehicleState>(body).copied() else {
-        return;
-    };
-    let Some(transform) = world.get::<Transform>(body).copied() else {
-        return;
-    };
+/// Plain fixed-step update: one suspension step for the vehicle body in `game`.
+pub fn drive(game: &mut Game) {
+    let tuning = game.tuning;
+    let delta = game.fixed_dt();
+    let input = game.input;
+    let body = game.body;
+    let state = game.vehicle_state;
+    let transform = game.physics.body_transform(body);
 
     let position = transform.translation;
     let rotation = transform.rotation;
@@ -190,24 +173,35 @@ pub fn drive(world: &mut World) {
     let chassis_forward = rotation * Vec3::Z;
     let heading = chassis_forward.x.atan2(chassis_forward.z);
 
-    let velocity = physics::read_velocity(world, body);
+    let velocity = game.physics.read_velocity(body);
     // The measured wheelbase centre sits 0.05 m ahead of the chassis centre, so the vertical
     // spring forces at the contacts would otherwise integrate into a pitch/roll torque. The
     // ground-alignment rule owns chassis tilt (plan §4.2 "keeps the parity alignment rule"),
     // so only the yaw part of the angular velocity is kept and used for point velocities.
     let yaw_angular = body_up * velocity.angular.dot(body_up);
-    physics::write_angular_velocity(world, body, yaw_angular);
+    game.physics.write_angular_velocity(body, yaw_angular);
 
     let steer = steer_angle(input.steer, plan_speed(velocity.linear, &tuning), &tuning);
     let wheel_mass = tuning.body_mass / 4.0;
     let forward_speed = velocity.linear.dot(chassis_forward);
-    let ray_dir = Dir3::new(-body_up).unwrap_or(Dir3::NEG_Y);
+    let ray_dir = {
+        let candidate = -body_up;
+        let normalized = candidate.normalize_or_zero();
+        if normalized == Vec3::ZERO {
+            Vec3::NEG_Y
+        } else {
+            normalized
+        }
+    };
 
     let mut normals = Vec3::ZERO;
     let mut contacts = 0usize;
     for ray in wheel_rays(&tuning) {
         let origin_world = position + rotation * ray.origin;
-        let Some(hit) = physics::probe_ray(world, origin_world, ray_dir, ray.length, body) else {
+        let Some(hit) = game
+            .physics
+            .probe_ray(origin_world, ray_dir, ray.length, body)
+        else {
             continue;
         };
 
@@ -238,7 +232,7 @@ pub fn drive(world: &mut World) {
             &tuning,
         );
         let total = hit.normal * normal_force + lateral * f_lat + forward * (f_eng + f_brake);
-        physics::apply_force_at_point(world, body, total, hit.point);
+        game.physics.apply_force_at_point(body, total, hit.point);
 
         normals += hit.normal;
         contacts += 1;
@@ -250,7 +244,8 @@ pub fn drive(world: &mut World) {
     } else {
         body_up
     };
-    physics::set_body_rotation(world, body, model_basis(heading, up));
+    game.physics
+        .set_body_rotation(body, model_basis(heading, up));
 
     let speed = plan_speed(velocity.linear, &tuning);
     let acceleration = state.acceleration
@@ -258,15 +253,13 @@ pub fn drive(world: &mut World) {
             * (delta * tuning.acceleration_smoothing);
     let grounded = contacts > 0;
 
-    if let Some(mut vehicle_state) = world.get_mut::<VehicleState>(body) {
-        *vehicle_state = VehicleState {
-            speed,
-            acceleration,
-            steer: yaw_angular.dot(body_up),
-            grounded,
-            heading,
-            up,
-            body_offset: state.body_offset,
-        };
-    }
+    game.vehicle_state = VehicleState {
+        speed,
+        acceleration,
+        steer: yaw_angular.dot(body_up),
+        grounded,
+        heading,
+        up,
+        body_offset: state.body_offset,
+    };
 }

@@ -1,6 +1,8 @@
-//! Vehicle vocabulary: shared components (`vehicle.gd` contract) and the controller seam.
+//! Vehicle vocabulary: shared state (`vehicle.gd` contract), pure model placement helpers and
+//! the controller seam.
 
-use bevy::prelude::*;
+use crate::config::Tuning;
+use crate::math::{Mat3, Quat, Transform, Vec3};
 
 pub mod controller;
 pub mod respawn;
@@ -20,7 +22,7 @@ pub use state::{VehicleInput, VehicleState};
 /// Godot sets `basis.y = new_y`, `basis.x = -basis.z.cross(new_y)` and orthonormalizes
 /// (x normalised, y made orthogonal to x, z = x × y); `basis.z` is the yaw-rotated forward axis
 /// (`Quat::from_rotation_y(heading) * Vec3::Z`). Both the controller (drive axis = `basis.x`) and
-/// presentation (`visuals`) need this orientation, so it lives in the shared vehicle vocabulary.
+/// presentation need this orientation, so it lives in the shared vehicle vocabulary.
 pub fn model_basis(heading: f32, up: Vec3) -> Quat {
     let yaw_forward = Quat::from_rotation_y(heading) * Vec3::Z;
     let y = up.normalize_or_zero();
@@ -45,24 +47,59 @@ pub fn model_basis(heading: f32, up: Vec3) -> Quat {
     Quat::from_mat3(&Mat3::from_cols(x, y, z))
 }
 
-/// Marker for the vehicle root entity.
-#[derive(Component, Debug, Clone, Copy, Default)]
+/// Model offset below the body centre for a controller style: the arcade sphere keeps the Godot
+/// 0.65 offset, the suspension chassis uses its measured equilibrium body-centre height so the
+/// GLB root sits on the ground plane.
+pub fn model_offset_y_for(style: ControllerStyle, tuning: &Tuning) -> f32 {
+    match style {
+        ControllerStyle::Arcade => tuning.model_offset_y,
+        ControllerStyle::Suspension => tuning.suspension_model_offset_y,
+    }
+}
+
+/// Model pose from the body pose for a controller style: the same basis and `scale = 1` as
+/// [`model_transform`], with the per-style offset ([`model_offset_y_for`]: Arcade 0.65,
+/// Suspension chassis-centre offset).
+pub fn model_transform_for(
+    body: Transform,
+    state: &VehicleState,
+    style: ControllerStyle,
+    tuning: &Tuning,
+) -> Transform {
+    Transform {
+        translation: body.translation - Vec3::Y * model_offset_y_for(style, tuning),
+        rotation: model_basis(state.heading, state.up),
+        scale: Vec3::ONE,
+    }
+}
+
+/// Model pose from the body pose: Godot `vehicle_model.position = sphere.position -
+/// Vector3(0, 0.65, 0)` plus the aligned model basis (`heading` yaw, `up` normal).
+///
+/// The sphere's own rolling rotation is deliberately not inherited: in Godot the model is a
+/// sibling of the rigid body (`Container`), oriented by `rotate_y` and the ground alignment only.
+pub fn model_transform(body: Transform, state: &VehicleState, tuning: &Tuning) -> Transform {
+    model_transform_for(body, state, ControllerStyle::Arcade, tuning)
+}
+
+/// Marker type for the vehicle root.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Vehicle;
 
-/// Marker for the entity carrying the dynamic body.
-#[derive(Component, Debug, Clone, Copy, Default)]
+/// Marker type for the dynamic body owner.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct VehicleBody;
 
-/// Marker for the vehicle model container entity (the GLB scene root whose children carry the
-/// `body` and wheel nodes that `visuals` drives).
-#[derive(Component, Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Marker type for the vehicle model container (the GLB scene root whose children carry the
+/// `body` and wheel nodes that presentation drives).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VehicleModel;
 
-/// A wheel node of the vehicle model, attached by GLB node name (`visuals::wheel_from_name`).
+/// A wheel node of the vehicle model, attached by GLB node name.
 ///
 /// `mount` is the wheel centre in model space (already multiplied by the 0.5 vehicle root
 /// scale); `front` and `left` select the steering yaw and the mirrored right-hand mount.
-#[derive(Component, Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Wheel {
     pub front: bool,
     pub left: bool,
@@ -74,23 +111,24 @@ pub struct Wheel {
 ///
 /// The yaw is stored beyond the plan §3.3 sketch because the front-wheel yaw lerp needs
 /// persistent state across frames; back wheels keep it at `0.0`.
-#[derive(Component, Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct WheelSpin {
     pub angle: f32,
     pub yaw: f32,
 }
 
 /// Body child tilt state (`vehicle_body.rotation.x` pitch and `.z` lean/roll).
-#[derive(Component, Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct BodyTilt {
     pub lean: f32,
     pub pitch: f32,
 }
 
 /// Ground probe on the vehicle: `origin` is relative to the body centre.
-#[derive(Component, Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GroundRay {
     pub origin: Vec3,
-    pub dir: Dir3,
+    /// Probe direction, unit length (the old direction type is replaced by a normalized vector).
+    pub dir: Vec3,
     pub max: f32,
 }

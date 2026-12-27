@@ -1,11 +1,14 @@
-//! Presentation effects driven by `VehicleState`: pooled smoke sprites and the drift-marks
-//! ribbon. Reads state, never physics (plan §3.1).
+//! Presentation effects driven by `VehicleState` (plan §3.2, §4 R6): pooled smoke quads and the
+//! drift-marks ribbon. Reads state, never physics.
 
 pub mod drift_marks;
 pub mod smoke;
 
-/// Deterministic linear congruential generator for visual jitter (plan §7: no unseeded RNG, so
-/// the same seed produces the same effect sequence under the L1 repeatability rule).
+use crate::config::Tuning;
+use crate::math::Transform;
+
+/// Deterministic linear congruential generator for visual jitter (no unseeded RNG, so the same
+/// seed produces the same effect sequence under the L1 repeatability rule).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FxRng {
     state: u32,
@@ -30,4 +33,46 @@ impl FxRng {
     pub fn next_range(&mut self, spread: f32) -> f32 {
         (self.next_unit() - 0.5) * spread
     }
+}
+
+/// Owned effects store: pooled smoke state and the drift-marks ribbon ring buffer.
+#[derive(Debug)]
+pub struct FxStore {
+    pub smoke: smoke::SmokePool,
+    pub drift_marks: drift_marks::DriftMarks,
+}
+
+impl FxStore {
+    pub fn new(tuning: &Tuning) -> Self {
+        Self {
+            smoke: smoke::spawn_smoke_pool(tuning),
+            drift_marks: drift_marks::spawn_drift_marks(tuning),
+        }
+    }
+}
+
+/// Frame presentation update against the owned [`crate::game::Game`] state: reads the vehicle
+/// model pose and body lean, then advances the smoke pool and drift-marks ribbon with the frame
+/// delta. Rear wheel contact positions come from the resolved vehicle visual (the motorcycle
+/// variant yields its single rear trail from the same helper).
+pub fn update(game: &mut crate::game::Game, render: &Transform, delta: f32) {
+    let lean = game.visual.body_lean();
+    let rear = game.visual.rear_wheel_positions(render);
+    let rear_positions: Vec<crate::math::Vec3> =
+        rear.iter().map(|(_, position)| *position).collect();
+    smoke::update(
+        &mut game.effects.smoke,
+        &game.vehicle_state,
+        lean,
+        &rear_positions,
+        delta,
+        &game.tuning,
+    );
+    drift_marks::update(
+        &mut game.effects.drift_marks,
+        &game.vehicle_state,
+        lean,
+        &rear,
+        &game.tuning,
+    );
 }

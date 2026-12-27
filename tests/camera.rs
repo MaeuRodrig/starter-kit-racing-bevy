@@ -1,26 +1,19 @@
-//! Camera tests (plan §5 M4, §6): pure follow/zoom/aim math against golden numbers derived from
-//! the Godot source (`origin/kit-Racing-godot/scripts/view.gd`,
-//! `origin/kit-Racing-godot/scenes/main.tscn` `View` + `Camera` nodes), plus the headless
-//! follow-camera acceptance checks on the real schedules.
+//! Camera tests (plan §4 R3, §5): pure follow/zoom/aim math against golden numbers from the Godot
+//! source (`origin/kit-Racing-godot/scripts/view.gd`,
+//! `origin/kit-Racing-godot/scenes/main.tscn` `View` + `Camera` nodes), plus direct follow-rig
+//! stepping (no engine schedule).
 //!
 //! `view.gd` per fixed step (delta = 1/60):
 //! - `self.position = self.position.lerp(target.get_vehicle_position(), delta * 4)`
 //! - `camera.position.z = lerp(camera.position.z, remap(clamp(|linear_speed|, 0, 1), 0, 1, 10, 20), delta * 0.5)`
 
-use std::time::Duration;
-
-use bevy::math::Vec3;
-use bevy::prelude::*;
-use bevy::time::TimeUpdateStrategy;
-use bevy::transform::TransformPlugin;
-
 use starter_kit_racing::camera::{
-    self, CameraRig, FollowCamera, camera_projection, camera_transform, follow_position,
-    speed_distance, view_basis, zoom_distance,
+    self, CameraRig, camera_3d, camera_transform, follow_position, speed_distance, view_basis,
+    zoom_distance,
 };
 use starter_kit_racing::config::Tuning;
-use starter_kit_racing::physics::VehicleVisualTransform;
-use starter_kit_racing::vehicle::{Vehicle, VehicleBody, VehicleState, visuals};
+use starter_kit_racing::math::{Quat, Transform, Vec3};
+use starter_kit_racing::vehicle::{VehicleState, model_transform};
 
 const TOL: f32 = 1e-4;
 const DT: f32 = 1.0 / 60.0;
@@ -201,12 +194,25 @@ fn camera_transform_places_the_camera_at_the_godot_scene_placement() {
 #[test]
 fn camera_projection_uses_fov_40_and_far_60() {
     let t = Tuning::default();
-    let Projection::Perspective(p) = camera_projection(&t) else {
-        panic!("the follow camera uses a perspective projection");
-    };
-    assert_close(p.fov, 40.0_f32.to_radians(), "fov 40 degrees");
-    assert_close(p.near, 0.05, "near plane");
-    assert_close(p.far, 60.0, "far plane 60");
+    let rig = CameraRig::new(&t);
+    let camera = camera_3d(&rig, &t);
+    assert_close(camera.fovy, 40.0_f32.to_radians(), "fov 40 degrees");
+    assert_close(camera.z_near, 0.05, "near plane");
+    assert_close(camera.z_far, 60.0, "far plane 60");
+    assert_vec_close(
+        camera.position,
+        camera_transform(t.camera_view_start, t.camera_distance_start, &t).translation,
+        "camera position from the rig",
+    );
+    // The camera looks along its -Z at the view origin (the vehicle).
+    let look = (camera.target - camera.position).normalize();
+    let to_view = (rig.view_position - camera.position).normalize();
+    assert_vec_close(look, to_view, "camera aims at the followed point");
+    assert_close(
+        (camera.up - view_basis(&t) * Vec3::Y).length(),
+        0.0,
+        "camera up matches the view basis' Y",
+    );
 }
 
 #[test]
@@ -223,46 +229,10 @@ fn camera_rig_starts_at_the_godot_view_placement() {
     );
 }
 
-/// Headless app with `visuals::place_vehicle_model` and `camera::follow_vehicle` in `Update`
-/// (the real schedule wiring from `src/main.rs`) and a 60 Hz fixed step.
-fn camera_app(frame_delta_secs: f32) -> App {
-    let mut app = App::new();
-    app.add_plugins((MinimalPlugins, TransformPlugin));
-    app.insert_resource(Tuning::default());
-    app.insert_resource(Time::<Fixed>::from_hz(60.0));
-    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
-        frame_delta_secs as f64,
-    )));
-    app.add_systems(
-        Update,
-        (
-            visuals::place_vehicle_model,
-            camera::follow_vehicle.after(visuals::place_vehicle_model),
-        ),
-    );
-    app.finish();
-    app.update();
-    app
-}
-
-fn spawn_vehicle(app: &mut App, position: Vec3, speed: f32) -> Entity {
-    app.world_mut()
-        .spawn((
-            Vehicle,
-            VehicleBody,
-            Transform::from_translation(position),
-            GlobalTransform::from_translation(position),
-            VehicleState { speed, ..default() },
-            VehicleVisualTransform::default(),
-        ))
-        .id()
-}
-
 #[test]
 fn follow_camera_lerps_to_the_vehicle_position_and_settles() {
-    let mut app = camera_app(DT);
-    spawn_vehicle(&mut app, Vec3::new(3.5, 0.5, 5.0), 0.0);
-    let camera = camera::spawn_follow_camera(app.world_mut(), &Tuning::default());
+    let tuning = Tuning::default();
+    let mut rig = CameraRig::new(&tuning);
 
     // Godot's View starts at (3.5, 0, 5); the vehicle model at spawn is (3.5, -0.15, 5).
     let mut previous = Vec3::new(3.5, 0.0, 5.0);
@@ -270,9 +240,7 @@ fn follow_camera_lerps_to_the_vehicle_position_and_settles() {
     let mut last_remaining = f32::INFINITY;
 
     for frame in 0..120 {
-        app.update();
-        let world = app.world_mut();
-        let rig = *world.entity(camera).get::<CameraRig>().expect("camera rig");
+        camera::follow(&mut rig, target, 0.0, DT, &tuning);
 
         // Each frame moves the View toward the vehicle model position and never reverses.
         let step = rig.view_position - previous;
@@ -298,14 +266,9 @@ fn follow_camera_lerps_to_the_vehicle_position_and_settles() {
     // The distance eases from 16 toward the standstill target 10 at 0.5/60 per frame.
     // 6 * (1 - 0.5/60)^2400 leaves a sub-1e-6 residual; 2280 more frames after the 120 above.
     for _ in 0..2280 {
-        app.update();
+        camera::follow(&mut rig, target, 0.0, DT, &tuning);
     }
-    let world = app.world_mut();
-    let rig = *world.entity(camera).get::<CameraRig>().expect("camera rig");
-    let transform = *world
-        .entity(camera)
-        .get::<Transform>()
-        .expect("camera transform");
+    let transform = camera::rig_transform(&rig, &tuning);
     assert_close(rig.distance, 10.0, "settled standstill distance");
     assert_close(
         (transform.translation - rig.view_position).length(),
@@ -321,19 +284,12 @@ fn follow_camera_lerps_to_the_vehicle_position_and_settles() {
 #[test]
 fn camera_distance_remaps_speed_to_10_20() {
     let tuning = Tuning::default();
+    let target = Vec3::new(3.5, -0.15, 5.0);
     for (speed, expected) in [(0.0_f32, 10.0_f32), (0.25, 12.5), (0.5, 15.0), (1.0, 20.0)] {
-        let mut app = camera_app(DT);
-        spawn_vehicle(&mut app, Vec3::new(3.5, 0.5, 5.0), speed);
-        let camera = camera::spawn_follow_camera(app.world_mut(), &tuning);
-
+        let mut rig = CameraRig::new(&tuning);
         for frame in 0..2400 {
-            app.update();
-            let world = app.world_mut();
-            let rig = *world.entity(camera).get::<CameraRig>().expect("camera rig");
-            let transform = *world
-                .entity(camera)
-                .get::<Transform>()
-                .expect("camera transform");
+            camera::follow(&mut rig, target, speed, DT, &tuning);
+            let transform = camera::rig_transform(&rig, &tuning);
             assert!(
                 (10.0 - TOL..=20.0 + TOL).contains(&rig.distance),
                 "speed {speed} frame {frame}: distance {} outside 10..20",
@@ -346,8 +302,6 @@ fn camera_distance_remaps_speed_to_10_20() {
                 "camera arm length",
             );
         }
-        let world = app.world_mut();
-        let rig = *world.entity(camera).get::<CameraRig>().expect("camera rig");
         // The f32 lerp stalls once `gap * rate` drops below half an ulp (at 20.0 the ulp is
         // 1.9e-6, so the fixed point sits up to 0.23 mm short of the target): 0.5 mm tolerance.
         assert!(
@@ -366,28 +320,31 @@ fn camera_does_not_jitter_at_144hz_updates_with_a_fixed_60hz_step() {
     const SPEED: f32 = 0.5;
     const FRAMES: usize = 144 * 30;
 
-    let mut app = camera_app(FRAME_DT);
-    spawn_vehicle(&mut app, Vec3::new(3.5, 0.5, 5.0), SPEED);
-    let camera = camera::spawn_follow_camera(app.world_mut(), &Tuning::default());
-    // The body moves once per fixed step (the 60 Hz staircase the camera sees).
-    app.add_systems(
-        FixedUpdate,
-        move |mut bodies: Query<&mut Transform, With<VehicleBody>>| {
-            for mut transform in &mut bodies {
-                transform.translation.x += VELOCITY / 60.0;
-            }
-        },
-    );
+    let tuning = Tuning::default();
+    let mut rig = CameraRig::new(&tuning);
+    let mut accumulator = 0.0_f32;
+    let mut body_position = Vec3::new(3.5, 0.5, 5.0);
+    let state = VehicleState {
+        speed: SPEED,
+        ..Default::default()
+    };
 
     let mut samples: Vec<Vec3> = Vec::with_capacity(FRAMES);
     for _ in 0..FRAMES {
-        app.update();
-        let world = app.world_mut();
-        let transform = *world
-            .entity(camera)
-            .get::<Transform>()
-            .expect("camera transform");
-        samples.push(transform.translation);
+        accumulator += FRAME_DT;
+        // The body moves once per fixed 60 Hz step (the staircase the camera sees).
+        while accumulator >= DT {
+            body_position.x += VELOCITY / 60.0;
+            accumulator -= DT;
+        }
+        let body = Transform {
+            translation: body_position,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+        };
+        let model = model_transform(body, &state, &tuning);
+        camera::follow(&mut rig, model.translation, SPEED, FRAME_DT, &tuning);
+        samples.push(camera::rig_transform(&rig, &tuning).translation);
     }
 
     // Steady state: the last 2 seconds (the distance finished easing to 15 m).
@@ -422,24 +379,13 @@ fn camera_does_not_jitter_at_144hz_updates_with_a_fixed_60hz_step() {
     }
     // The lag behind the vehicle is bounded (the lerp keeps up with the 10 m/s body) and the
     // camera stays in the 10..20 m distance band.
-    let world = app.world_mut();
-    let rig = *world.entity(camera).get::<CameraRig>().expect("camera rig");
-    let transform = *world
-        .entity(camera)
-        .get::<Transform>()
-        .expect("camera transform");
+    let transform = camera::rig_transform(&rig, &tuning);
     assert!(
         (10.0 - TOL..=20.0 + TOL).contains(&rig.distance),
         "distance {} outside 10..20",
         rig.distance
     );
-    let vehicle_x = world
-        .query_filtered::<&Transform, With<VehicleBody>>()
-        .single(world)
-        .expect("one vehicle body")
-        .translation
-        .x;
-    let lag = vehicle_x - rig.view_position.x;
+    let lag = body_position.x - rig.view_position.x;
     assert!(
         lag > 0.0 && lag < 5.0,
         "the view trails the body by a bounded lag, got {lag}"
@@ -452,36 +398,20 @@ fn camera_does_not_jitter_at_144hz_updates_with_a_fixed_60hz_step() {
 }
 
 #[test]
-fn spawned_follow_camera_carries_the_godot_projection_and_placement() {
-    let mut app = camera_app(DT);
+fn camera_3d_carries_the_godot_projection_and_placement() {
     let tuning = Tuning::default();
-    let camera = camera::spawn_follow_camera(app.world_mut(), &tuning);
-    let world = app.world_mut();
-
-    let entity = world.entity(camera);
-    assert!(
-        entity.contains::<FollowCamera>(),
-        "the follow camera carries the FollowCamera marker"
-    );
-    assert!(
-        entity.contains::<Camera3d>(),
-        "the follow camera carries Camera3d"
-    );
-    let Projection::Perspective(p) = entity.get::<Projection>().expect("projection") else {
-        panic!("the follow camera uses a perspective projection");
-    };
-    assert_close(p.fov, 40.0_f32.to_radians(), "fov 40 degrees");
-    assert_close(p.far, 60.0, "far 60");
-    assert_close(p.near, 0.05, "near 0.05");
-    let rig = *entity.get::<CameraRig>().expect("camera rig");
+    let rig = CameraRig::new(&tuning);
+    let camera = camera_3d(&rig, &tuning);
+    assert_close(camera.fovy, 40.0_f32.to_radians(), "fov 40 degrees");
+    assert_close(camera.z_far, 60.0, "far 60");
+    assert_close(camera.z_near, 0.05, "near 0.05");
     assert_eq!(
         rig,
         CameraRig::new(&tuning),
         "rig at the Godot scene placement"
     );
-    let transform = *entity.get::<Transform>().expect("camera transform");
     assert_vec_close(
-        transform.translation,
+        camera.position,
         camera_transform(
             tuning.camera_view_start,
             tuning.camera_distance_start,

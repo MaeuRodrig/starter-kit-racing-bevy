@@ -1,14 +1,13 @@
-//! Headless tests for the M7 procedural engine synth (S1, S2, S6, S7): determinism, finite/bounded
-//! output, response to rpm/load, and the `Decodable` streaming source.
+//! Headless tests for the procedural engine synth (plan §3.6, §4 R7): determinism, finite/bounded
+//! output, response to rpm/load, and the mixer voice that replaces the old streaming decoder.
 //!
-//! Pure DSP plus a plain iterator: no window, no audio device and no Bevy app required.
+//! Pure DSP plus a plain sample iterator: no window, no audio device and no framework app
+//! required.
 
 use std::sync::Arc;
 
-use bevy::audio::{Decodable, Sample, Source};
-
 use starter_kit_racing::audio::engine_synth::{
-    ENGINE_SYNTH_SAMPLE_RATE, EngineCore, EngineSynth, EngineSynthParams,
+    ENGINE_SYNTH_SAMPLE_RATE, EngineCore, EngineSynthParams, EngineSynthVoice,
 };
 
 const SAMPLE_RATE: u32 = 44_100;
@@ -140,39 +139,30 @@ fn later_settled_block_differs_from_the_first_block() {
 }
 
 #[test]
-fn decoder_is_an_infinite_mono_stream_at_44100_hz() {
+fn synth_voice_is_an_infinite_mono_stream_at_44100_hz() {
+    assert_eq!(
+        ENGINE_SYNTH_SAMPLE_RATE, 44_100,
+        "engine synth renders at 44.1 kHz"
+    );
     let params = Arc::new(EngineSynthParams::default());
-    let synth = EngineSynth::new(Arc::clone(&params), ENGINE_SYNTH_SAMPLE_RATE);
-    let mut decoder = synth.decoder();
+    let mut voice = EngineSynthVoice::new(Arc::clone(&params), ENGINE_SYNTH_SAMPLE_RATE);
+    assert_eq!(voice.sample_rate(), 44_100, "mixer voice reports 44.1 kHz");
 
-    assert_eq!(decoder.channels().get(), 1, "decoder must be mono");
-    assert_eq!(
-        decoder.sample_rate().get(),
-        44_100,
-        "decoder must report 44.1 kHz"
-    );
-    assert_eq!(decoder.current_span_len(), None, "stream is infinite");
-    assert_eq!(decoder.total_duration(), None, "duration is unknown");
-
-    let samples: Vec<Sample> = decoder.by_ref().take(4096).collect();
-    assert_eq!(
-        samples.len(),
-        4096,
-        "infinite stream keeps yielding samples"
-    );
+    let samples: Vec<f32> = (0..4096).map(|_| voice.next_sample()).collect();
+    assert_eq!(samples.len(), 4096, "infinite voice keeps yielding samples");
     for (index, &sample) in samples.iter().enumerate() {
         assert!(
             sample.is_finite(),
-            "decoder sample {index} is not finite: {sample}"
+            "voice sample {index} is not finite: {sample}"
         );
         assert!(
             sample.abs() <= 1.001,
-            "decoder sample {index} out of bounds: {sample}"
+            "voice sample {index} out of bounds: {sample}"
         );
     }
     assert!(
         rms(&samples) > 0.001,
-        "default idle decoder stream must be audible"
+        "default idle voice stream must be audible"
     );
 }
 
@@ -193,12 +183,11 @@ fn shared_params_round_trip_bits_and_drive_the_stream() {
     );
 
     let params = Arc::new(params);
-    let synth = EngineSynth::new(Arc::clone(&params), ENGINE_SYNTH_SAMPLE_RATE);
 
-    let mut low = synth.decoder();
-    let low_samples: Vec<Sample> = low.by_ref().take(2048).collect();
+    let mut low = EngineSynthVoice::new(Arc::clone(&params), ENGINE_SYNTH_SAMPLE_RATE);
+    let low_samples: Vec<f32> = (0..2048).map(|_| low.next_sample()).collect();
 
-    // Change the shared params; a fresh decoder starts from the same LCG seed and core state,
+    // Change the shared params; a fresh voice starts from the same LCG seed and core state,
     // so any difference between the streams comes from the shared params.
     params.set_rpm(6700.0);
     params.set_load(1.0);
@@ -213,8 +202,8 @@ fn shared_params_round_trip_bits_and_drive_the_stream() {
         "load update visible through shared cell"
     );
 
-    let mut high = synth.decoder();
-    let high_samples: Vec<Sample> = high.by_ref().take(2048).collect();
+    let mut high = EngineSynthVoice::new(Arc::clone(&params), ENGINE_SYNTH_SAMPLE_RATE);
+    let high_samples: Vec<f32> = (0..2048).map(|_| high.next_sample()).collect();
 
     assert!(
         buffers_differ(&low_samples, &high_samples),

@@ -1,9 +1,9 @@
 //! Vehicle state as pure data: no physics type, no engine handle.
 
-use bevy::prelude::*;
+use crate::math::Vec3;
 
 /// Driving input for the current fixed step (Godot `input.x` steer, `input.z` throttle).
-#[derive(Resource, Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct VehicleInput {
     /// Forward (+) / brake-reverse (-) plan input, range -1..=1.
     pub throttle: f32,
@@ -12,7 +12,7 @@ pub struct VehicleInput {
 }
 
 /// Observable vehicle state shared by both controller styles (plan §3.3, §4.2).
-#[derive(Component, Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VehicleState {
     /// Godot `linear_speed`: plan-speed state, converges to the throttle target.
     pub speed: f32,

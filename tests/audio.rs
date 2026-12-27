@@ -1,32 +1,64 @@
-//! Headless runtime-audio tests for M7 T3 (S1, S3, S4, S5, S6, S8): the `AudioState` resource
-//! and the pure-state update systems driven from `VehicleState`/`VehicleInput`/`BodyTilt` and
-//! `ImpactQueue`. No audio device, no asset server, no physics plugin; golden numbers come from
-//! the T1 formulas (Godot `vehicle.gd:149-196` and JS `Audio.js`).
+//! Buffer-rendered audio tests for the macroquad port (plan §3.6, §4 R7):
+//! pure remap goldens from Godot `vehicle.gd` / JS `Audio.js`, runtime audio state stepping,
+//! 3-gear RPM curve, spatial attenuation from the camera/listener transform, impact one-shots,
+//! engine sample/synth mode switching and decoded OGG sample playback. No audio device is used:
+//! every mix assertion renders into a `Vec<f32>` with [`AudioEngine::render_into`].
 
-use std::time::Duration;
+use std::f32::consts::TAU;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use bevy::audio::{AudioPlayer, AudioSource, PlaybackMode, PlaybackSettings, Volume};
-use bevy::prelude::*;
-use bevy::time::TimeUpdateStrategy;
-use bevy::transform::TransformPlugin;
-
-use starter_kit_racing::audio::engine_synth::{EngineSynth, EngineSynthParams};
+use starter_kit_racing::audio::engine_synth::ENGINE_SYNTH_SAMPLE_RATE;
+use starter_kit_racing::audio::impact::{IMPACT_SAMPLE_RATE, ImpactSoundMode};
 use starter_kit_racing::audio::{
-    AudioListener, AudioState, EngineSoundMode, EngineSynthHandle, GearModel, ImpactRequest,
-    ImpactSound, SampleEngineSound, SkidSound, SynthEngineSound, VehicleAudioPlugin,
-    sample_engine_speed, sample_engine_volume_db, spawn_impact_sounds, spawn_vehicle_audio,
-    sync_synth_params, synth_engine_gain, synth_gain_step, synth_rpm,
+    AudioEngine, AudioState, EngineSoundMode, GearModel, ImpactRequest, Sample, SampleBank,
+    db_to_linear, distance_attenuation, distance_cutoff, engine_pitch_step, engine_pitch_target,
+    engine_throttle_factor, engine_volume_db_step, engine_volume_db_target, gear_model_load,
+    impact_volume_db, is_audible, remap, sample_engine_speed, sample_engine_volume_db,
+    skid_pitch_step, skid_pitch_target, skid_volume_db_step, skid_volume_db_target,
+    step_gear_model, synth_engine_gain, synth_gain_step, synth_gain_target, synth_load, synth_rpm,
 };
+use starter_kit_racing::camera::{self, CameraRig};
 use starter_kit_racing::config::Tuning;
-use starter_kit_racing::physics::{ImpactEvent, ImpactQueue};
-use starter_kit_racing::scene_assets::{AUDIO_SAMPLES, AssetHandles};
-use starter_kit_racing::vehicle::{
-    BodyTilt, ControllerStyle, VehicleBody, VehicleInput, VehicleState,
-};
+use starter_kit_racing::game::Game;
+use starter_kit_racing::game::lap_timer::LapTimer;
+use starter_kit_racing::math::{Transform, Vec3};
+use starter_kit_racing::physics::ImpactEvent;
+use starter_kit_racing::track::cells::TRACK_CELLS;
+use starter_kit_racing::vehicle::{ControllerStyle, VehicleInput, VehicleState};
 
-const FIXED_DT_SECS: f64 = 1.0 / 60.0;
 const DT: f32 = 1.0 / 60.0;
 const TOL: f32 = 1e-4;
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Unique temporary directory removed when the test ends (only files this test created).
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "starter_kit_racing_audio_{pid}_{id}_{label}",
+            pid = std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("the unique temp directory is created");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
 
 fn assert_close(actual: f32, expected: f32, what: &str) {
     assert!(
@@ -35,80 +67,447 @@ fn assert_close(actual: f32, expected: f32, what: &str) {
     );
 }
 
-/// Headless app with `VehicleAudioPlugin`, the shared resources and a seeded clock.
-fn audio_app_with_style(tuning: Tuning, style: Option<ControllerStyle>) -> App {
-    let mut app = App::new();
-    app.add_plugins((MinimalPlugins, TransformPlugin, VehicleAudioPlugin));
-    app.insert_resource(tuning);
-    if let Some(style) = style {
-        app.insert_resource(style);
+fn assets_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("assets")
+}
+
+fn rms(buffer: &[f32]) -> f64 {
+    let sum_sq: f64 = buffer.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    (sum_sq / buffer.len() as f64).sqrt()
+}
+
+fn max_abs(buffer: &[f32]) -> f32 {
+    buffer
+        .iter()
+        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+}
+
+/// Synthetic sample bank: constant engine sample, a one-sample impulse engine sample helper,
+/// silent skid and a short impact one-shot.
+fn constant_bank(engine_value: f32) -> SampleBank {
+    SampleBank {
+        engine: Sample::new(vec![engine_value; 64], IMPACT_SAMPLE_RATE),
+        engine_motorcycle: Sample::new(vec![engine_value; 64], IMPACT_SAMPLE_RATE),
+        impact: Sample::new(vec![0.5; 256], IMPACT_SAMPLE_RATE),
+        skid: Sample::new(vec![0.0; 64], IMPACT_SAMPLE_RATE),
     }
-    app.insert_resource(VehicleInput::default());
-    app.insert_resource(ImpactQueue::default());
-    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
-        FIXED_DT_SECS,
-    )));
-    app.finish();
-    // Prime the clock: `TimePlugin`'s first update has delta 0.
-    app.update();
-    app
 }
 
-fn audio_app(tuning: Tuning) -> App {
-    audio_app_with_style(tuning, None)
+/// Engine sample with one impulse at index 0 in a 64-sample loop: the pulse repeats every
+/// `64 / pitch` output frames, which exposes the playback-rate remap directly in the buffer.
+fn impulse_bank() -> SampleBank {
+    let mut engine = vec![0.0_f32; 64];
+    engine[0] = 1.0;
+    SampleBank {
+        engine: Sample::new(engine.clone(), IMPACT_SAMPLE_RATE),
+        engine_motorcycle: Sample::new(engine, IMPACT_SAMPLE_RATE),
+        impact: Sample::new(vec![0.0; 64], IMPACT_SAMPLE_RATE),
+        skid: Sample::new(vec![0.0; 64], IMPACT_SAMPLE_RATE),
+    }
 }
 
-fn spawn_vehicle(app: &mut App, state: VehicleState) -> Entity {
-    app.world_mut()
-        .spawn((VehicleBody, state, Transform::default()))
-        .id()
+fn seeded_state(engine_volume_db: f32, engine_pitch: f32) -> AudioState {
+    AudioState {
+        engine_volume_db,
+        engine_pitch,
+        ..Default::default()
+    }
 }
 
-fn spawn_tilt(app: &mut App, lean: f32) -> Entity {
-    app.world_mut()
-        .spawn((BodyTilt { lean, pitch: 0.0 }, Transform::default()))
-        .id()
+fn listener_at(position: Vec3) -> Transform {
+    Transform::from_translation(position)
 }
 
-fn spawn_listener(app: &mut App, translation: Vec3) -> Entity {
-    app.world_mut()
-        .spawn((
-            AudioListener,
-            GlobalTransform::from_translation(translation),
-        ))
-        .id()
+fn vehicle_at(position: Vec3) -> Transform {
+    Transform::from_translation(position)
 }
 
-fn set_state(app: &mut App, vehicle: Entity, speed: f32, acceleration: f32) {
-    *app.world_mut().get_mut::<VehicleState>(vehicle).unwrap() = VehicleState {
-        speed,
-        acceleration,
-        ..default()
+// ---------------------------------------------------------------------------
+// Pure formula goldens (ported from the Bevy-era audio section)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn audio_tuning_holds_the_godot_and_js_audio_numbers() {
+    let t = Tuning::default();
+    assert_close(t.engine_volume_db_min, -15.0, "engine volume db min");
+    assert_close(t.engine_volume_db_max, -5.0, "engine volume db max");
+    assert_close(t.engine_volume_input_max, 1.5, "engine volume input max");
+    assert_close(t.engine_volume_rate, 5.0, "engine volume rate");
+    assert_close(t.engine_pitch_min, 0.5, "engine pitch min");
+    assert_close(t.engine_pitch_max, 3.0, "engine pitch max");
+    assert_close(t.engine_pitch_rate, 2.0, "engine pitch rate");
+    assert_close(
+        t.engine_throttle_pitch_bonus,
+        0.2,
+        "engine throttle pitch bonus",
+    );
+    assert_close(
+        t.engine_throttle_pitch_threshold,
+        0.1,
+        "engine throttle pitch threshold",
+    );
+    assert_close(t.skid_volume_db_min, -10.0, "skid volume db min");
+    assert_close(t.skid_volume_db_max, 0.0, "skid volume db max");
+    assert_close(t.skid_volume_db_off, -80.0, "skid volume db off");
+    assert_close(t.skid_volume_rate, 10.0, "skid volume rate");
+    assert_close(t.skid_intensity_max, 2.0, "skid intensity max");
+    assert_close(t.skid_pitch_min, 1.0, "skid pitch min");
+    assert_close(t.skid_pitch_max, 3.0, "skid pitch max");
+    assert_close(t.skid_pitch_rate, 0.1, "skid pitch rate");
+    assert_close(t.impact_max_velocity, 6.0, "impact max velocity");
+    assert_close(t.impact_volume_db_min, -20.0, "impact volume db min");
+    assert_close(t.impact_volume_db_max, 0.0, "impact volume db max");
+    assert_eq!(t.engine_gear_count, 3, "gear count");
+    assert_close(t.engine_upshift_rpm, 0.92, "upshift rpm");
+    assert_close(t.engine_downshift_rpm, 0.35, "downshift rpm");
+    assert_close(t.engine_shift_cooldown, 0.35, "shift cooldown");
+    assert_close(t.engine_shift_cut, 0.12, "shift cut");
+    assert_close(t.engine_rpm_rise_rate, 4.0, "rise rate");
+    assert_close(t.engine_rpm_fall_rate, 4.0, "fall rate");
+    assert_close(t.engine_rpm_rise_load_base, 0.3, "rise load base");
+    assert_close(t.engine_in_gear_gain, 0.85, "in gear gain");
+    assert_close(t.engine_load_rpm_gain, 0.2, "load rpm gain");
+    assert_close(t.engine_rpm_clamp_max, 1.05, "rpm clamp max");
+    assert_close(t.engine_upshift_rpm_reset, 0.45, "upshift rpm reset");
+    assert_close(t.engine_downshift_rpm_reset, 0.78, "downshift rpm reset");
+    assert_close(t.engine_upshift_load_gate, 0.1, "upshift load gate");
+    assert_close(t.synth_rpm_idle, 1000.0, "synth rpm idle");
+    assert_close(t.synth_rpm_max, 6700.0, "synth rpm max");
+    assert_close(t.synth_gain_min, 0.06, "synth gain min");
+    assert_close(t.synth_gain_max, 0.3, "synth gain max");
+    assert_close(t.synth_gain_input_max, 1.5, "synth gain input max");
+    assert_close(t.synth_gain_time_constant, 0.08, "synth gain time constant");
+    assert_close(t.impact_duration, 0.6, "impact duration");
+    assert_close(t.impact_hard_velocity, 2.5, "impact hard velocity");
+    assert_close(t.impact_hardness_soft, 0.4, "impact hardness soft");
+    assert_close(t.impact_hardness_hard, 1.0, "impact hardness hard");
+    assert_eq!(t.impact_variations, 3, "impact variations");
+    assert_close(t.impact_normalize_peak, 0.9, "impact normalize peak");
+    assert_close(t.audio_max_distance, 60.0, "audio max distance");
+}
+
+#[test]
+fn audio_engine_remaps_follow_vehicle_gd() {
+    let t = Tuning::default();
+    assert_close(engine_throttle_factor(0.4), 0.4, "throttle factor");
+    assert_close(
+        engine_throttle_factor(-0.6),
+        0.6,
+        "throttle factor uses abs",
+    );
+    assert_close(engine_throttle_factor(2.0), 1.0, "throttle factor clamps");
+
+    assert_close(
+        engine_volume_db_target(0.0, 0.0, &t),
+        -15.0,
+        "engine volume at rest",
+    );
+    assert_close(
+        engine_volume_db_target(1.0, 1.0, &t),
+        -5.0,
+        "engine volume full speed and throttle",
+    );
+    assert_close(
+        engine_volume_db_target(0.5, 0.0, &t),
+        -11.666_667,
+        "engine volume half speed",
+    );
+    assert_close(
+        engine_volume_db_target(0.25, 0.5, &t),
+        -11.666_667,
+        "engine volume throttle adds half weight",
+    );
+    assert_close(
+        engine_volume_db_target(-0.5, -0.5, &t),
+        -10.0,
+        "engine volume uses abs speed and throttle",
+    );
+    assert_close(
+        engine_volume_db_step(-15.0, -5.0, DT, &t),
+        -14.166_667,
+        "engine volume step",
+    );
+
+    assert_close(engine_pitch_target(0.0, 0.0, &t), 0.5, "pitch at rest");
+    assert_close(engine_pitch_target(1.0, 0.0, &t), 3.0, "pitch full speed");
+    assert_close(engine_pitch_target(0.5, 0.0, &t), 1.75, "pitch half speed");
+    assert_close(
+        engine_pitch_target(0.5, 0.2, &t),
+        1.95,
+        "pitch throttle bonus above threshold",
+    );
+    assert_close(
+        engine_pitch_target(0.5, 0.1, &t),
+        1.75,
+        "pitch throttle bonus is strict above 0.1",
+    );
+    assert_close(
+        engine_pitch_target(0.5, -0.2, &t),
+        1.95,
+        "pitch throttle bonus uses abs throttle",
+    );
+    assert_close(
+        engine_pitch_step(0.5, 3.0, DT, &t),
+        0.583_333_3,
+        "engine pitch step",
+    );
+}
+
+#[test]
+fn audio_skid_and_impact_remaps_follow_vehicle_gd() {
+    let t = Tuning::default();
+    assert_close(
+        skid_volume_db_target(0.25, &t),
+        -80.0,
+        "skid off at the threshold",
+    );
+    assert_close(
+        skid_volume_db_target(0.2, &t),
+        -80.0,
+        "skid off below the threshold",
+    );
+    assert_close(
+        skid_volume_db_target(0.26, &t),
+        -9.942_857,
+        "skid volume just above the threshold",
+    );
+    assert_close(
+        skid_volume_db_target(1.0, &t),
+        -5.714_285_5,
+        "skid volume at mid intensity",
+    );
+    assert_close(
+        skid_volume_db_target(2.0, &t),
+        0.0,
+        "skid volume at max intensity",
+    );
+    assert_close(
+        skid_volume_db_target(3.5, &t),
+        0.0,
+        "skid volume clamps above max",
+    );
+    assert_close(
+        skid_volume_db_step(-80.0, 0.0, DT, &t),
+        -66.666_664,
+        "skid volume step",
+    );
+    assert_close(skid_pitch_target(0.0, &t), 1.0, "skid pitch floor");
+    assert_close(skid_pitch_target(2.0, &t), 2.0, "skid pitch mid");
+    assert_close(
+        skid_pitch_target(-2.5, &t),
+        2.5,
+        "skid pitch uses abs speed",
+    );
+    assert_close(skid_pitch_target(4.0, &t), 3.0, "skid pitch ceiling");
+    assert_close(
+        skid_pitch_step(1.0, 3.0, &t),
+        1.2,
+        "skid pitch step is a per-frame 0.1 lerp",
+    );
+
+    assert_close(impact_volume_db(0.0, &t), -20.0, "impact at rest");
+    assert_close(impact_volume_db(3.0, &t), -10.0, "impact mid speed");
+    assert_close(impact_volume_db(6.0, &t), 0.0, "impact ceiling");
+    assert_close(impact_volume_db(9.0, &t), 0.0, "impact clamps above 6");
+    assert_close(impact_volume_db(-1.0, &t), -20.0, "impact clamps below 0");
+
+    assert_close(db_to_linear(0.0), 1.0, "0 dB is unity");
+    assert_close(db_to_linear(-20.0), 0.1, "-20 dB");
+    assert_close(db_to_linear(-15.0), 0.177_827_9, "-15 dB");
+    assert_close(db_to_linear(-5.0), 0.562_341_3, "-5 dB");
+    assert_close(remap(0.75, 0.0, 1.5, 0.06, 0.3), 0.18, "generic remap");
+    assert!(is_audible(0.0, &t), "at the listener is audible");
+    assert!(is_audible(60.0, &t), "at the max distance is audible");
+    assert!(!is_audible(60.001, &t), "beyond max distance is off-screen");
+    assert!(!is_audible(120.0, &t), "far away is off-screen");
+    assert_close(distance_cutoff(0.0), 24_000.0, "cutoff at listener");
+    assert_close(distance_cutoff(6.0), 24_000.0, "cutoff floor distance 6");
+    assert!(
+        distance_cutoff(30.0) < distance_cutoff(10.0),
+        "distance cutoff darkens with distance"
+    );
+    assert_close(
+        distance_cutoff(100.0),
+        1_200.0,
+        "cutoff clamps at 1.2 kHz far away",
+    );
+    assert_close(
+        distance_attenuation(0.0, &t),
+        1.0,
+        "spatial gain is unity at the unit distance",
+    );
+    assert_close(distance_attenuation(10.0, &t), 1.0, "unity at unit_size");
+    assert_close(
+        distance_attenuation(20.0, &t),
+        0.5,
+        "inverse distance attenuation",
+    );
+    assert_close(
+        distance_attenuation(61.0, &t),
+        0.0,
+        "beyond audio_max_distance is silent",
+    );
+}
+
+#[test]
+fn audio_engine_gear_model_follows_the_js_three_gear_curve() {
+    let t = Tuning::default();
+    assert_close(gear_model_load(0.7), 0.7, "load is forward throttle");
+    assert_close(gear_model_load(-0.5), 0.0, "brake or reverse is no load");
+    assert_close(gear_model_load(1.5), 1.0, "load clamps");
+
+    let initial = GearModel::default();
+    assert_close(initial.rpm, 0.0, "initial rpm");
+    assert_eq!(initial.gear, 0, "initial gear");
+    assert_close(initial.shift_cooldown, 0.0, "initial cooldown");
+
+    let mut model = GearModel::default();
+    step_gear_model(&mut model, DT, 0.5, 0.0, &t);
+    assert_close(model.rpm, 0.017, "gear model rpm after one rising step");
+    assert_eq!(model.gear, 0);
+
+    let mut model = GearModel {
+        rpm: 0.5,
+        gear: 0,
+        shift_cooldown: 0.0,
     };
+    step_gear_model(&mut model, DT, 0.0, 0.0, &t);
+    assert_close(
+        model.rpm,
+        0.5 * (1.0 - 4.0 * DT),
+        "gear model rpm after one falling step",
+    );
+
+    let mut model = GearModel::default();
+    let mut saw_gear_one = false;
+    for _ in 0..240 {
+        step_gear_model(&mut model, DT, 1.0, 1.0, &t);
+        if model.gear == 1 {
+            saw_gear_one = true;
+        }
+        assert!(model.gear <= 2, "never exceeds the top gear");
+        assert!(model.rpm <= 1.05 + TOL, "rpm stays clamped");
+    }
+    assert!(saw_gear_one, "upshifts through gear one");
+    assert_eq!(model.gear, 2, "settles in the top gear at full speed");
+    assert!(model.rpm > 0.92, "top gear revs high");
+
+    let mut model = GearModel {
+        rpm: 1.0,
+        gear: 2,
+        shift_cooldown: 0.0,
+    };
+    let mut saw_gear_one = false;
+    for _ in 0..240 {
+        step_gear_model(&mut model, DT, 0.0, 0.0, &t);
+        if model.gear == 1 {
+            saw_gear_one = true;
+        }
+        assert!(model.gear >= 0, "never drops below the bottom gear");
+    }
+    assert!(saw_gear_one, "downshifts through gear one");
+    assert_eq!(model.gear, 0, "settles in the bottom gear at rest");
+    assert!(model.rpm < 0.35, "bottom gear revs low at rest");
+
+    let mut model = GearModel {
+        rpm: 0.95,
+        gear: 0,
+        shift_cooldown: 0.0,
+    };
+    step_gear_model(&mut model, DT, 1.0, 0.0, &t);
+    assert_eq!(model.gear, 0, "no upshift without load");
+
+    let mut model = GearModel {
+        rpm: 0.30,
+        gear: 1,
+        shift_cooldown: 0.0,
+    };
+    step_gear_model(&mut model, DT, 0.0, 0.0, &t);
+    assert_eq!(model.gear, 0, "downshift at low rpm");
+    assert_close(model.rpm, 0.78, "downshift resets rpm to 0.78");
+    assert_close(model.shift_cooldown, 0.35, "downshift starts the cooldown");
+
+    let mut model = GearModel {
+        rpm: 0.95,
+        gear: 0,
+        shift_cooldown: 0.1,
+    };
+    step_gear_model(&mut model, DT, 1.0, 1.0, &t);
+    assert_eq!(model.gear, 0, "cooldown blocks the upshift");
+    assert_close(
+        model.shift_cooldown,
+        0.1 - DT,
+        "cooldown counts down with delta",
+    );
+
+    let model = GearModel {
+        rpm: 0.5,
+        gear: 1,
+        shift_cooldown: 0.0,
+    };
+    assert_close(synth_rpm(&model, &t), 3850.0, "synth rpm at half scale");
+    assert_close(
+        synth_load(&model, 0.8, &t),
+        0.8,
+        "synth load when not shifting",
+    );
+    let shifting = GearModel {
+        rpm: 0.5,
+        gear: 1,
+        shift_cooldown: 0.3,
+    };
+    assert_close(
+        synth_load(&shifting, 0.8, &t),
+        0.0,
+        "synth load is cut at the start of a shift",
+    );
+    let settled = GearModel {
+        rpm: 0.5,
+        gear: 1,
+        shift_cooldown: 0.2,
+    };
+    assert_close(
+        synth_load(&settled, 0.8, &t),
+        0.8,
+        "synth load returns once the cut window ends",
+    );
+
+    assert_close(synth_gain_target(0.0, 0.0, &t), 0.06, "synth gain at rest");
+    assert_close(
+        synth_gain_target(1.0, 1.0, &t),
+        0.3,
+        "synth gain at full speed and throttle",
+    );
+    assert_close(
+        synth_gain_target(0.5, 0.5, &t),
+        0.18,
+        "synth gain at half speed and throttle",
+    );
+    assert_close(
+        synth_gain_step(0.06, 0.3, 0.08, &t),
+        0.06 + 0.24 * 0.632_120_6,
+        "synth gain exponential step",
+    );
 }
 
-fn set_lean(app: &mut App, tilt: Entity, lean: f32) {
-    app.world_mut().get_mut::<BodyTilt>(tilt).unwrap().lean = lean;
-}
+// ---------------------------------------------------------------------------
+// Runtime audio state stepping (ported from the Bevy-era audio suite)
+// ---------------------------------------------------------------------------
 
-fn set_throttle(app: &mut App, throttle: f32) {
-    app.world_mut().resource_mut::<VehicleInput>().throttle = throttle;
-}
-
-fn audio(app: &App) -> AudioState {
-    app.world().resource::<AudioState>().clone()
+fn default_engine(tuning: Tuning) -> AudioEngine {
+    AudioEngine::new(&tuning, ENGINE_SYNTH_SAMPLE_RATE)
 }
 
 #[test]
 fn default_state_and_engine_remaps_track_speed_and_throttle() {
     let tuning = Tuning::default();
-    let mut app = audio_app(tuning);
+    let engine = default_engine(tuning);
 
-    let default = audio(&app);
+    let default = engine.state();
     assert_eq!(
         default,
         AudioState::default(),
-        "plugin initializes defaults"
+        "engine initializes defaults"
     );
     assert_close(default.engine_volume_db, 0.0, "Godot engine volume default");
     assert_close(default.engine_pitch, 1.0, "Godot engine pitch default");
@@ -127,16 +526,20 @@ fn default_state_and_engine_remaps_track_speed_and_throttle() {
     assert!(default.impact_requests.is_empty());
     assert_eq!(default.impact_request_count, 0);
 
-    let vehicle = spawn_vehicle(&mut app, VehicleState::default());
-    set_state(&mut app, vehicle, 0.5, 0.5);
-    set_throttle(&mut app, 0.2);
-    {
-        let mut state = app.world_mut().resource_mut::<AudioState>();
-        state.engine_volume_db = -10.0;
-        state.engine_pitch = 1.5;
-    }
-    app.update();
-    let stepped = audio(&app);
+    let state = VehicleState {
+        speed: 0.5,
+        acceleration: 0.5,
+        ..Default::default()
+    };
+    let input = VehicleInput {
+        throttle: 0.2,
+        steer: 0.0,
+    };
+    let mut seeded = seeded_state(-10.0, 1.5);
+    seeded.synth_gain = 0.06;
+    engine.set_state(seeded);
+    engine.update_engine(&state, &input, 0.0, DT);
+    let stepped = engine.state();
     // T1 goldens: speed 0.5, throttle 0.2 -> volume target -11.0 dB, pitch target 1.95.
     assert_close(
         stepped.engine_volume_db,
@@ -149,26 +552,39 @@ fn default_state_and_engine_remaps_track_speed_and_throttle() {
         "engine pitch step from 1.5 toward 1.95 at delta*2",
     );
 
-    // Rest steady state: full convergence to -15 dB and 0.5 pitch.
-    set_state(&mut app, vehicle, 0.0, 0.0);
-    set_throttle(&mut app, 0.0);
+    let rest = VehicleState::default();
+    let idle = VehicleInput::default();
     for _ in 0..360 {
-        app.update();
+        engine.update_engine(&rest, &idle, 0.0, DT);
     }
-    let rest = audio(&app);
-    assert_close(rest.engine_volume_db, -15.0, "rest engine volume floor");
-    assert_close(rest.engine_pitch, 0.5, "rest engine pitch floor");
-
-    // Full speed/full throttle: -5 dB and 3.2 pitch.
-    set_state(&mut app, vehicle, 1.0, 1.0);
-    set_throttle(&mut app, 1.0);
-    for _ in 0..360 {
-        app.update();
-    }
-    let full = audio(&app);
-    assert_close(full.engine_volume_db, -5.0, "full engine volume ceiling");
+    let rest_state = engine.state();
     assert_close(
-        full.engine_pitch,
+        rest_state.engine_volume_db,
+        -15.0,
+        "rest engine volume floor",
+    );
+    assert_close(rest_state.engine_pitch, 0.5, "rest engine pitch floor");
+
+    let full = VehicleState {
+        speed: 1.0,
+        acceleration: 1.0,
+        ..Default::default()
+    };
+    let full_input = VehicleInput {
+        throttle: 1.0,
+        steer: 0.0,
+    };
+    for _ in 0..360 {
+        engine.update_engine(&full, &full_input, 0.0, DT);
+    }
+    let full_state = engine.state();
+    assert_close(
+        full_state.engine_volume_db,
+        -5.0,
+        "full engine volume ceiling",
+    );
+    assert_close(
+        full_state.engine_pitch,
         3.2,
         "full pitch 3.0 + throttle bonus 0.2",
     );
@@ -177,15 +593,17 @@ fn default_state_and_engine_remaps_track_speed_and_throttle() {
 #[test]
 fn skid_audio_gate_and_pitch_lerp() {
     let tuning = Tuning::default();
-    let mut app = audio_app(tuning);
-    let vehicle = spawn_vehicle(&mut app, VehicleState::default());
-    let tilt = spawn_tilt(&mut app, 0.0);
+    let engine = default_engine(tuning);
+    let input = VehicleInput::default();
 
     // Drift intensity exactly 0.25: strict `>` gate keeps skid silent.
-    set_state(&mut app, vehicle, 0.5, 0.25);
-    set_lean(&mut app, tilt, 0.0);
-    app.update();
-    let silent = audio(&app);
+    let state = VehicleState {
+        speed: 0.5,
+        acceleration: 0.25,
+        ..Default::default()
+    };
+    engine.update_engine(&state, &input, 0.0, DT);
+    let silent = engine.state();
     assert_eq!(
         silent.skid_volume_db, -80.0,
         "threshold keeps skid at -80 dB"
@@ -193,10 +611,13 @@ fn skid_audio_gate_and_pitch_lerp() {
     assert_close(silent.skid_pitch, 1.0, "pitch below speed 1 stays 1.0");
 
     // speed |2.5 - 2.5| + |0.4| * 2 = 0.8 > 0.25.
-    set_state(&mut app, vehicle, 2.5, 2.5);
-    set_lean(&mut app, tilt, 0.4);
-    app.update();
-    let first = audio(&app);
+    let state = VehicleState {
+        speed: 2.5,
+        acceleration: 2.5,
+        ..Default::default()
+    };
+    engine.update_engine(&state, &input, 0.4, DT);
+    let first = engine.state();
     // intensity 0.8 -> target remap(.8, .25, 2, -10, 0) = -6.857143; step from -80 at 10*delta.
     assert_close(
         first.skid_volume_db,
@@ -205,8 +626,8 @@ fn skid_audio_gate_and_pitch_lerp() {
     );
     assert_close(first.skid_pitch, 1.15, "pitch lerps 0.1 toward clamp(2.5)");
 
-    app.update();
-    let second = audio(&app);
+    engine.update_engine(&state, &input, 0.4, DT);
+    let second = engine.state();
     assert_close(
         second.skid_volume_db,
         first.skid_volume_db + (-6.857_143_f32 - first.skid_volume_db) * (10.0 * DT),
@@ -222,35 +643,30 @@ fn skid_audio_gate_and_pitch_lerp() {
 #[test]
 fn impact_events_produce_one_shot_requests_per_vehicle_contact() {
     let tuning = Tuning::default();
-    let mut app = audio_app(tuning);
-    let vehicle = spawn_vehicle(&mut app, VehicleState::default());
-    let other = app.world_mut().spawn(Transform::default()).id();
+    let engine = default_engine(tuning);
+    let vehicle = starter_kit_racing::physics::BodyHandle(0);
+    let other = starter_kit_racing::physics::BodyHandle(1);
 
-    {
-        let mut queue = app.world_mut().resource_mut::<ImpactQueue>();
-        queue.0.push(ImpactEvent {
+    let events = [
+        ImpactEvent {
             body: vehicle,
             relative_speed: 3.0,
             point: Vec3::new(1.0, 2.0, 3.0),
-        });
-        queue.0.push(ImpactEvent {
+        },
+        ImpactEvent {
             body: other,
             relative_speed: 9.0,
             point: Vec3::new(9.0, 9.0, 9.0),
-        });
-        queue.0.push(ImpactEvent {
+        },
+        ImpactEvent {
             body: vehicle,
             relative_speed: 6.0,
             point: Vec3::new(4.0, 5.0, 6.0),
-        });
-    }
-    app.update();
+        },
+    ];
+    engine.on_impacts(&events, vehicle);
 
-    assert!(
-        app.world().resource::<ImpactQueue>().0.is_empty(),
-        "queue drained"
-    );
-    let first = audio(&app);
+    let first = engine.state();
     assert_eq!(
         first.impact_requests.len(),
         2,
@@ -276,71 +692,65 @@ fn impact_events_produce_one_shot_requests_per_vehicle_contact() {
         "6 m/s relative speed maps to 0 dB"
     );
 
-    // Next update with an empty queue adds no repeat.
-    app.update();
-    let second = audio(&app);
-    assert_eq!(
-        second.impact_requests.len(),
-        2,
-        "no replay from an empty queue"
+    // Mixing drains pending requests into voices once; an empty impact slice adds no repeat.
+    engine.mix_update(
+        &listener_at(Vec3::ZERO),
+        &vehicle_at(Vec3::ZERO),
+        &VehicleState::default(),
+        &VehicleInput::default(),
+        0.0,
+        DT,
     );
-    assert_eq!(second.impact_request_count, 2);
-
-    // Non-vehicle contact alone is ignored and still drained.
-    app.world_mut()
-        .resource_mut::<ImpactQueue>()
-        .0
-        .push(ImpactEvent {
-            body: other,
-            relative_speed: 4.0,
-            point: Vec3::new(7.0, 8.0, 9.0),
-        });
-    app.update();
     assert!(
-        app.world().resource::<ImpactQueue>().0.is_empty(),
-        "ignored event drained"
+        engine.state().impact_requests.is_empty(),
+        "requests are consumed when mixed into one-shot voices"
     );
-    let third = audio(&app);
-    assert_eq!(
-        third.impact_requests.len(),
-        2,
-        "NPC contact adds no request"
-    );
-    assert_eq!(third.impact_request_count, 2);
+    assert_eq!(engine.state().impact_request_count, 2);
 
-    // No vehicle body: drain and ignore without panicking.
-    let mut no_vehicle = audio_app(Tuning::default());
-    let stray = no_vehicle.world_mut().spawn(Transform::default()).id();
-    no_vehicle
-        .world_mut()
-        .resource_mut::<ImpactQueue>()
-        .0
-        .push(ImpactEvent {
-            body: stray,
-            relative_speed: 4.0,
-            point: Vec3::ZERO,
-        });
-    no_vehicle.update();
-    assert!(no_vehicle.world().resource::<ImpactQueue>().0.is_empty());
-    let empty = audio(&no_vehicle);
-    assert!(empty.impact_requests.is_empty());
-    assert_eq!(empty.impact_request_count, 0);
+    engine.on_impacts(&[], vehicle);
+    assert_eq!(engine.state().impact_request_count, 2);
+    assert_eq!(
+        engine.state().impact_requests.len(),
+        0,
+        "no replay from an empty impact slice"
+    );
+
+    // Non-vehicle contact alone is ignored.
+    let stray = [ImpactEvent {
+        body: other,
+        relative_speed: 4.0,
+        point: Vec3::new(7.0, 8.0, 9.0),
+    }];
+    engine.on_impacts(&stray, vehicle);
+    assert!(engine.state().impact_requests.is_empty());
+    assert_eq!(engine.state().impact_request_count, 2);
 }
 
 #[test]
 fn offscreen_listener_gate_silences_and_restores_audio() {
     let tuning = Tuning::default();
-    let mut app = audio_app(tuning);
-    let vehicle = spawn_vehicle(&mut app, VehicleState::default());
-    let tilt = spawn_tilt(&mut app, 0.4);
-    let listener = spawn_listener(&mut app, Vec3::new(100.0, 0.0, 0.0));
-    set_state(&mut app, vehicle, 0.8, 0.8);
-    set_throttle(&mut app, 0.5);
-    let _ = tilt;
+    let engine = default_engine(tuning);
+    let state = VehicleState {
+        speed: 0.8,
+        acceleration: 0.8,
+        ..Default::default()
+    };
+    let input = VehicleInput {
+        throttle: 0.5,
+        steer: 0.0,
+    };
+    let vehicle = starter_kit_racing::physics::BodyHandle(0);
 
     // 100 m away > 60 m max distance: off-screen.
-    app.update();
-    let offscreen = audio(&app);
+    engine.mix_update(
+        &listener_at(Vec3::new(100.0, 0.0, 0.0)),
+        &vehicle_at(Vec3::ZERO),
+        &state,
+        &input,
+        0.4,
+        DT,
+    );
+    let offscreen = engine.state();
     assert_close(offscreen.listener_distance, 100.0, "listener distance");
     assert!(
         !offscreen.audible,
@@ -351,40 +761,33 @@ fn offscreen_listener_gate_silences_and_restores_audio() {
     assert_close(offscreen.synth_gain, 0.0, "synth gain forced zero");
 
     // Off-screen impacts are drained and dropped.
-    app.world_mut()
-        .resource_mut::<ImpactQueue>()
-        .0
-        .push(ImpactEvent {
-            body: vehicle,
-            relative_speed: 4.0,
-            point: Vec3::ZERO,
-        });
-    app.update();
-    assert!(
-        app.world().resource::<ImpactQueue>().0.is_empty(),
-        "event drained"
-    );
-    let dropped = audio(&app);
-    assert!(
-        dropped.impact_requests.is_empty(),
-        "off-screen impact dropped"
-    );
-    assert_eq!(dropped.impact_request_count, 0);
+    let event = [ImpactEvent {
+        body: vehicle,
+        relative_speed: 4.0,
+        point: Vec3::ZERO,
+    }];
+    engine.on_impacts(&event, vehicle);
+    assert!(engine.state().impact_requests.is_empty());
+    assert_eq!(engine.state().impact_request_count, 0);
 
     // Move the listener within 60 m: audible again and stepping resumes from -80 dB.
-    *app.world_mut()
-        .get_mut::<GlobalTransform>(listener)
-        .unwrap() = GlobalTransform::from_translation(Vec3::new(30.0, 0.0, 0.0));
-    app.world_mut()
-        .resource_mut::<ImpactQueue>()
-        .0
-        .push(ImpactEvent {
+    engine.mix_update(
+        &listener_at(Vec3::new(30.0, 0.0, 0.0)),
+        &vehicle_at(Vec3::ZERO),
+        &state,
+        &input,
+        0.4,
+        DT,
+    );
+    engine.on_impacts(
+        &[ImpactEvent {
             body: vehicle,
             relative_speed: 3.0,
             point: Vec3::new(1.0, 0.0, 0.0),
-        });
-    app.update();
-    let restored = audio(&app);
+        }],
+        vehicle,
+    );
+    let restored = engine.state();
     assert_close(restored.listener_distance, 30.0, "listener moved in range");
     assert!(restored.audible, "within audio_max_distance is audible");
     // speed 0.8, throttle 0.5 -> target -8 dB; one step from -80 at delta*5.
@@ -393,7 +796,6 @@ fn offscreen_listener_gate_silences_and_restores_audio() {
         -80.0 + (-8.0 + 80.0) * (5.0 * DT),
         "engine volume stepping resumes from silence",
     );
-    // Drift intensity 0.8 -> skid target -6.857143; step from -80 at 10*delta.
     assert_close(
         restored.skid_volume_db,
         -80.0 + 73.142_86_f32 * (10.0 * DT),
@@ -407,13 +809,10 @@ fn offscreen_listener_gate_silences_and_restores_audio() {
     assert_eq!(restored.impact_requests.len(), 1, "audible impact accepted");
     assert_eq!(restored.impact_requests[0].volume_db, -10.0);
 
-    // No listener at all: distance 0 and audible.
-    let mut no_listener = audio_app(Tuning::default());
-    let vehicle = spawn_vehicle(&mut no_listener, VehicleState::default());
-    set_state(&mut no_listener, vehicle, 0.8, 0.8);
-    set_throttle(&mut no_listener, 0.5);
-    no_listener.update();
-    let audible = audio(&no_listener);
+    // Without a listener update, defaults stay at distance 0/audible and normal stepping runs.
+    let fresh = default_engine(tuning);
+    fresh.update_engine(&state, &input, 0.4, DT);
+    let audible = fresh.state();
     assert_close(audible.listener_distance, 0.0, "no listener: distance 0");
     assert!(audible.audible, "no listener: audible");
     assert_close(
@@ -421,46 +820,37 @@ fn offscreen_listener_gate_silences_and_restores_audio() {
         -8.0 * (5.0 * DT),
         "normal engine step without a listener",
     );
-
-    // No vehicle body: listener distance and audibility state stay unchanged.
-    let mut no_vehicle = audio_app(Tuning::default());
-    let _listener = spawn_listener(&mut no_vehicle, Vec3::new(10.0, 0.0, 0.0));
-    {
-        let mut state = no_vehicle.world_mut().resource_mut::<AudioState>();
-        state.listener_distance = 5.0;
-        state.audible = false;
-    }
-    no_vehicle.update();
-    let kept = audio(&no_vehicle);
-    assert_close(
-        kept.listener_distance,
-        5.0,
-        "no vehicle keeps listener distance",
-    );
-    assert!(!kept.audible, "no vehicle keeps audibility");
 }
 
 #[test]
 fn gear_model_and_synth_params_follow_three_gear_curve() {
     let tuning = Tuning::default();
-    let mut app = audio_app(tuning);
-    let vehicle = spawn_vehicle(&mut app, VehicleState::default());
+    let engine = default_engine(tuning);
+    let rest = VehicleState::default();
+    let idle = VehicleInput::default();
 
     for _ in 0..5 {
-        app.update();
+        engine.update_engine(&rest, &idle, 0.0, DT);
     }
-    let rest = audio(&app);
-    assert_eq!(rest.gear.gear, 0, "rest stays in gear 0");
-    assert_close(rest.synth_rpm, 1000.0, "rest synth rpm is idle");
+    let rest_state = engine.state();
+    assert_eq!(rest_state.gear.gear, 0, "rest stays in gear 0");
+    assert_close(rest_state.synth_rpm, 1000.0, "rest synth rpm is idle");
 
-    set_state(&mut app, vehicle, 1.0, 1.0);
-    set_throttle(&mut app, 1.0);
-    let mut prev_gear = audio(&app).gear.gear;
+    let full = VehicleState {
+        speed: 1.0,
+        acceleration: 1.0,
+        ..Default::default()
+    };
+    let full_input = VehicleInput {
+        throttle: 1.0,
+        steer: 0.0,
+    };
+    let mut prev_gear = engine.state().gear.gear;
     let mut shifts = Vec::new();
     let mut just_shifted = false;
     for _ in 0..400 {
-        app.update();
-        let state = audio(&app);
+        engine.update_engine(&full, &full_input, 0.0, DT);
+        let state = engine.state();
         if state.gear.gear > prev_gear {
             shifts.push(state.gear.gear);
             assert_close(state.synth_load, 0.0, "shift frame cuts synth load to 0");
@@ -477,94 +867,90 @@ fn gear_model_and_synth_params_follow_three_gear_curve() {
         "full throttle upshifts through gears 1 and 2"
     );
 
-    let full = audio(&app);
-    assert_eq!(full.gear.gear, 2, "top gear reached");
-    assert_close(full.gear.rpm, 1.05, "rpm settles at clamp target 1.05");
+    let top = engine.state();
+    assert_eq!(top.gear.gear, 2, "top gear reached");
+    assert_close(top.gear.rpm, 1.05, "rpm settles at clamp target 1.05");
     assert_close(
-        full.synth_rpm,
-        synth_rpm(&full.gear, &tuning),
+        top.synth_rpm,
+        synth_rpm(&top.gear, &tuning),
         "synth rpm follows idle + (redline - idle) * gear rpm",
     );
-    assert_close(full.synth_load, 1.0, "full load outside the shift window");
-    assert_close(full.synth_gain, 0.3, "synth gain approaches 0.3");
+    assert_close(top.synth_load, 1.0, "full load outside the shift window");
+    assert_close(top.synth_gain, 0.3, "synth gain approaches 0.3");
 }
 
 fn shared_run(style: ControllerStyle) -> AudioState {
     let tuning = Tuning::default();
-    let mut app = audio_app_with_style(tuning, Some(style));
-    let vehicle = spawn_vehicle(
-        &mut app,
-        VehicleState {
-            speed: 0.7,
-            acceleration: 0.5,
-            ..default()
-        },
-    );
-    let _tilt = spawn_tilt(&mut app, 0.1);
-    let _listener = spawn_listener(&mut app, Vec3::new(20.0, 0.0, 0.0));
-    set_throttle(&mut app, 0.4);
-    app.world_mut()
-        .resource_mut::<ImpactQueue>()
-        .0
-        .push(ImpactEvent {
-            body: vehicle,
-            relative_speed: 3.5,
-            point: Vec3::new(1.0, 0.0, 0.0),
-        });
+    let dir = TempDir::new("shared");
+    let timer = LapTimer::new(&TRACK_CELLS, "", dir.path());
+    let mut game = Game::with_style(tuning, style, timer);
+    game.vehicle_state = VehicleState {
+        speed: 0.7,
+        acceleration: 0.5,
+        ..Default::default()
+    };
+    game.input = VehicleInput {
+        throttle: 0.4,
+        steer: 0.0,
+    };
+    let listener = listener_at(Vec3::new(20.0, 0.0, 0.0));
+    let vehicle = vehicle_at(Vec3::ZERO);
+    let tip = [ImpactEvent {
+        body: game.body,
+        relative_speed: 3.5,
+        point: Vec3::new(1.0, 0.0, 0.0),
+    }];
     for _ in 0..10 {
-        app.update();
+        game.audio.mix_update(
+            &listener,
+            &vehicle,
+            &game.vehicle_state,
+            &game.input,
+            0.1,
+            DT,
+        );
     }
-    audio(&app)
+    game.audio.on_impacts(&tip, game.body);
+    game.audio.mix_update(
+        &listener,
+        &vehicle,
+        &game.vehicle_state,
+        &game.input,
+        0.1,
+        DT,
+    );
+    game.audio.state()
 }
 
 #[test]
 fn shared_speed_mapping_is_identical_across_controller_styles() {
     let arcade = shared_run(ControllerStyle::Arcade);
     let suspension = shared_run(ControllerStyle::Suspension);
-
     assert_eq!(
         arcade, suspension,
         "both controllers feed the same VehicleState contract to the audio systems"
     );
     assert!(arcade.audible, "listener within 60 m is audible");
-    assert_eq!(arcade.impact_requests.len(), 1, "impact request collected");
+    assert_eq!(
+        arcade.impact_requests.len(),
+        0,
+        "impact was mixed into a voice"
+    );
     assert_eq!(arcade.impact_request_count, 1);
     assert!(
         arcade.engine_pitch > AudioState::default().engine_pitch,
-        "engine pitch follows the shared speed",
+        "engine pitch follows the shared speed"
     );
     assert_ne!(
         arcade.engine_volume_db,
         AudioState::default().engine_volume_db,
-        "engine volume follows speed and throttle",
+        "engine volume follows speed and throttle"
     );
 }
 
 // ---------------------------------------------------------------------------
-// T4 playback wiring tests
+// Mixer / buffer-rendered playback tests (replacing the old engine plugin tests)
 // ---------------------------------------------------------------------------
-
-/// Fresh headless app with the asset storages `spawn_vehicle_audio` needs and no audio device.
-fn playback_app() -> App {
-    let mut app = App::new();
-    app.add_plugins((MinimalPlugins, TransformPlugin));
-    app.insert_resource(Assets::<EngineSynth>::default());
-    app.insert_resource(Assets::<AudioSource>::default());
-    app.finish();
-    app
-}
-
-fn sample_audio_handles(app: &mut App) -> AssetHandles {
-    let mut handles = AssetHandles::default();
-    let mut assets = app.world_mut().resource_mut::<Assets<AudioSource>>();
-    for (index, name) in AUDIO_SAMPLES.iter().enumerate() {
-        let handle = assets.add(AudioSource {
-            bytes: std::sync::Arc::from(vec![index as u8]),
-        });
-        handles.audio.insert(name, handle);
-    }
-    handles
-}
 
 #[test]
 fn engine_sound_mode_selects_sample_or_synth_output() {
@@ -579,7 +965,7 @@ fn engine_sound_mode_selects_sample_or_synth_output() {
         engine_volume_db: -9.5,
         engine_pitch: 1.75,
         synth_gain: 0.21,
-        ..default()
+        ..Default::default()
     };
     assert_close(
         sample_engine_volume_db(EngineSoundMode::Sample, &state, &tuning),
@@ -617,10 +1003,9 @@ fn engine_sound_mode_selects_sample_or_synth_output() {
         state.synth_gain,
         "Synth mode drives the synth gain",
     );
-
     let offscreen = AudioState {
         synth_gain: 0.0,
-        ..state.clone()
+        ..state
     };
     assert_close(
         synth_engine_gain(EngineSoundMode::Synth, &offscreen),
@@ -629,468 +1014,457 @@ fn engine_sound_mode_selects_sample_or_synth_output() {
     );
 }
 
-fn impact_app(handles: AssetHandles, state: AudioState) -> App {
-    let mut app = App::new();
-    app.add_plugins((MinimalPlugins, TransformPlugin));
-    app.insert_resource(handles);
-    app.insert_resource(state);
-    app.add_systems(Update, spawn_impact_sounds);
-    app.finish();
-    app
+#[test]
+fn decoded_shipped_oggs_are_finite_non_silent_mono_samples() {
+    let bank = SampleBank::load(&assets_root()).expect("decode all shipped OGG samples");
+    for (name, sample) in [
+        ("engine", &bank.engine),
+        ("engine-motorcycle", &bank.engine_motorcycle),
+        ("impact", &bank.impact),
+        ("skid", &bank.skid),
+    ] {
+        assert!(!sample.samples.is_empty(), "{name} decodes to samples");
+        assert!(
+            sample.sample_rate >= 8_000 && sample.sample_rate <= 96_000,
+            "{name} reports a plausible sample rate: {}",
+            sample.sample_rate
+        );
+        assert!(
+            sample.samples.iter().all(|sample| sample.is_finite()),
+            "{name} decoded samples are finite"
+        );
+        assert!(
+            rms(&sample.samples) > 1e-4,
+            "{name} decoded samples are non-silent"
+        );
+        assert!(
+            max_abs(&sample.samples) <= 1.0 + TOL,
+            "{name} decoded samples stay bounded"
+        );
+    }
 }
 
 #[test]
-fn spawn_impact_sounds_consumes_each_pending_request_once() {
-    let mut handles = AssetHandles::default();
-    let impact_handle = Handle::<AudioSource>::default();
-    handles.audio.insert("impact", impact_handle.clone());
+fn sample_engine_pitch_remap_changes_loop_period_in_rendered_buffer() {
+    let tuning = Tuning::default();
+    let engine = AudioEngine::new(&tuning, ENGINE_SYNTH_SAMPLE_RATE);
+    engine.set_samples(impulse_bank());
+    engine.set_state(seeded_state(0.0, 1.0));
 
-    let requests = vec![
-        ImpactRequest {
+    let mut slow = vec![0.0_f32; 192];
+    engine.render_into(&mut slow, 192);
+    assert!(
+        slow[0].abs() > 0.5,
+        "pitch 1 plays the loop's impulse at frame 0: {}",
+        slow[0]
+    );
+    assert!(
+        slow[64].abs() > 0.5,
+        "pitch 1 repeats the loop impulse every 64 frames: {}",
+        slow[64]
+    );
+    assert!(
+        slow[32].abs() < 0.05,
+        "no impulse at frame 32 at pitch 1: {}",
+        slow[32]
+    );
+
+    engine.set_state(seeded_state(0.0, 2.0));
+    let mut fast = vec![0.0_f32; 192];
+    engine.render_into(&mut fast, 192);
+    assert!(
+        fast[32].abs() > 0.5,
+        "pitch 2 reaches the loop impulse at frame 32 (double playback rate): {}",
+        fast[32]
+    );
+    assert!(
+        fast[64].abs() > 0.5,
+        "pitch 2 reaches the loop again at frame 64: {}",
+        fast[64]
+    );
+    assert!(
+        fast[32].abs() > slow[32].abs() + 0.4,
+        "doubling pitch advances the sample pointer twice as fast"
+    );
+}
+
+#[test]
+fn sample_engine_volume_remap_scales_rendered_amplitude() {
+    let tuning = Tuning::default();
+    let engine = AudioEngine::new(&tuning, ENGINE_SYNTH_SAMPLE_RATE);
+    engine.set_samples(constant_bank(0.25));
+    engine.set_state(seeded_state(0.0, 1.0));
+
+    let mut loud = vec![0.0_f32; 2048];
+    engine.render_into(&mut loud, 2048);
+    let loud_rms = rms(&loud[1536..]);
+
+    engine.set_state(seeded_state(-20.0, 1.0));
+    let mut quiet = vec![0.0_f32; 2048];
+    engine.render_into(&mut quiet, 2048);
+    let quiet_rms = rms(&quiet[1536..]);
+
+    assert!(loud_rms > 0.05, "loud engine sample renders: {loud_rms}");
+    assert!(
+        quiet_rms > 0.001,
+        "quiet engine sample renders: {quiet_rms}"
+    );
+    let ratio = quiet_rms / loud_rms;
+    assert!(
+        (ratio - 0.1).abs() < 0.02,
+        "-20 dB remap scales amplitude by 0.1: ratio {ratio}"
+    );
+}
+
+#[test]
+fn spatial_attenuation_derives_gain_from_listener_transform() {
+    let tuning = Tuning::default();
+    let engine = AudioEngine::new(&tuning, ENGINE_SYNTH_SAMPLE_RATE);
+    engine.set_samples(constant_bank(0.25));
+    engine.set_state(seeded_state(0.0, 1.0));
+
+    let render_at_distance = |distance: f32| -> f32 {
+        engine.update_listener(&listener_at(Vec3::new(distance, 0.0, 0.0)), Vec3::ZERO);
+        let mut buffer = vec![0.0_f32; 2048];
+        engine.render_into(&mut buffer, 2048);
+        rms(&buffer[1536..]) as f32
+    };
+
+    let near = render_at_distance(10.0);
+    let mid = render_at_distance(40.0);
+    let edge = render_at_distance(60.0);
+    let far = render_at_distance(61.0);
+
+    assert!(near > 0.05, "near listener is audible: {near}");
+    assert!(
+        mid < near && mid > edge,
+        "attenuation falls with distance: near {near}, mid {mid}, edge {edge}"
+    );
+    assert_eq!(
+        far, 0.0,
+        "beyond audio_max_distance the rendered buffer is silent"
+    );
+    assert_close(
+        engine.state().listener_distance,
+        61.0,
+        "listener distance comes from the listener transform",
+    );
+    assert!(!engine.state().audible, "61 m is off-screen");
+}
+
+#[test]
+fn spatial_attenuation_uses_the_camera_rig_transform() {
+    let tuning = Tuning::default();
+    let rig = CameraRig::new(&tuning);
+    let camera_transform = camera::rig_transform(&rig, &tuning);
+    let vehicle = vehicle_at(Vec3::new(0.0, 0.0, -25.0));
+    let expected_distance = camera_transform.translation.distance(vehicle.translation);
+
+    let engine = AudioEngine::new(&tuning, ENGINE_SYNTH_SAMPLE_RATE);
+    engine.mix_update(
+        &camera_transform,
+        &vehicle,
+        &VehicleState::default(),
+        &VehicleInput::default(),
+        0.0,
+        DT,
+    );
+    let state = engine.state();
+    assert_close(
+        state.listener_distance,
+        expected_distance,
+        "listener distance is the camera rig to vehicle distance",
+    );
+    assert!(
+        state.audible,
+        "camera rig follow distance stays within audio_max_distance"
+    );
+}
+
+#[test]
+fn engine_synth_mode_replaces_sample_engine_in_the_mix() {
+    let tuning = Tuning::default();
+    let engine = AudioEngine::new(&tuning, ENGINE_SYNTH_SAMPLE_RATE);
+    engine.set_samples(constant_bank(0.5));
+    let state = AudioState {
+        engine_volume_db: -6.0,
+        engine_pitch: 1.0,
+        synth_gain: 0.2,
+        synth_rpm: 3500.0,
+        synth_load: 0.5,
+        ..Default::default()
+    };
+    engine.set_state(state);
+
+    let mut sample_buffer = vec![0.0_f32; 2048];
+    engine.render_into(&mut sample_buffer, 2048);
+    assert!(
+        rms(&sample_buffer) > 0.01,
+        "sample engine renders in Sample mode"
+    );
+
+    engine.set_engine_mode(EngineSoundMode::Synth);
+    let mut synth_buffer = vec![0.0_f32; 2048];
+    engine.render_into(&mut synth_buffer, 2048);
+    assert!(
+        rms(&synth_buffer) > 0.001,
+        "procedural synth renders in Synth mode"
+    );
+    assert_ne!(
+        sample_buffer, synth_buffer,
+        "Synth mode replaces the sample engine voice"
+    );
+    assert!(max_abs(&synth_buffer) <= 1.0, "synth mix stays bounded");
+}
+
+#[test]
+fn impact_one_shot_sample_plays_once_and_then_goes_silent() {
+    let tuning = Tuning::default();
+    let engine = AudioEngine::new(&tuning, ENGINE_SYNTH_SAMPLE_RATE);
+    engine.set_samples(constant_bank(0.0));
+    engine.set_state(AudioState {
+        engine_volume_db: tuning.skid_volume_db_off,
+        skid_volume_db: tuning.skid_volume_db_off,
+        synth_gain: 0.0,
+        ..Default::default()
+    });
+    let vehicle = starter_kit_racing::physics::BodyHandle(0);
+    engine.on_impacts(
+        &[ImpactEvent {
+            body: vehicle,
             relative_speed: 3.0,
-            volume_db: -10.0,
+            point: Vec3::new(1.0, 0.0, 0.0),
+        }],
+        vehicle,
+    );
+    engine.mix_update(
+        &listener_at(Vec3::ZERO),
+        &vehicle_at(Vec3::ZERO),
+        &VehicleState::default(),
+        &VehicleInput::default(),
+        0.0,
+        DT,
+    );
+
+    let mut first = vec![0.0_f32; 512];
+    engine.render_into(&mut first, 512);
+    assert!(
+        max_abs(&first[..200]) > 0.05,
+        "impact one-shot starts audibly: {}",
+        max_abs(&first[..200])
+    );
+    assert!(
+        max_abs(&first[300..]) < 1e-6,
+        "impact one-shot finishes after the sample length: {}",
+        max_abs(&first[300..])
+    );
+    assert_eq!(engine.active_impact_voices(), 0, "one-shot voice retired");
+
+    let mut later = vec![0.0_f32; 512];
+    engine.render_into(&mut later, 512);
+    assert!(
+        max_abs(&later) < 1e-6,
+        "impact does not loop or replay: {}",
+        max_abs(&later)
+    );
+    assert_eq!(
+        engine.state().impact_request_count,
+        1,
+        "counter is not reset after mixing"
+    );
+}
+
+#[test]
+fn impact_synth_mode_renders_a_bounded_one_shot_voice() {
+    let tuning = Tuning::default();
+    let engine = AudioEngine::new(&tuning, ENGINE_SYNTH_SAMPLE_RATE);
+    engine.set_samples(constant_bank(0.0));
+    engine.set_state(AudioState {
+        engine_volume_db: tuning.skid_volume_db_off,
+        skid_volume_db: tuning.skid_volume_db_off,
+        synth_gain: 0.0,
+        ..Default::default()
+    });
+    engine.set_impact_mode(ImpactSoundMode::Synth);
+    assert_eq!(engine.impact_mode(), ImpactSoundMode::Synth);
+
+    let vehicle = starter_kit_racing::physics::BodyHandle(0);
+    let requests = [
+        ImpactEvent {
+            body: vehicle,
+            relative_speed: 1.0,
             point: Vec3::new(1.0, 2.0, 3.0),
         },
-        ImpactRequest {
-            relative_speed: 6.0,
-            volume_db: 0.0,
+        ImpactEvent {
+            body: vehicle,
+            relative_speed: 3.0,
             point: Vec3::new(4.0, 5.0, 6.0),
         },
     ];
-    let state = AudioState {
-        impact_requests: requests.clone(),
-        impact_request_count: requests.len(),
-        ..default()
-    };
-    let mut app = impact_app(handles, state);
-    app.update();
-
-    let spawned: Vec<(Handle<AudioSource>, PlaybackSettings, Vec3)> = app
-        .world_mut()
-        .query_filtered::<(&AudioPlayer<AudioSource>, &PlaybackSettings, &Transform), With<ImpactSound>>()
-        .iter(app.world())
-        .map(|(player, settings, transform)| {
-            (player.0.clone(), *settings, transform.translation)
-        })
-        .collect();
-    assert_eq!(spawned.len(), 2, "one entity per pending impact request");
-    for request in &requests {
-        let (handle, settings, _) = spawned
-            .iter()
-            .find(|(_, _, translation)| *translation == request.point)
-            .unwrap_or_else(|| panic!("impact at {:?} was spawned", request.point));
-        assert_eq!(*handle, impact_handle, "impact handle cloned");
-        assert!(
-            matches!(settings.mode, PlaybackMode::Despawn),
-            "one-shot despawns"
-        );
-        assert!(settings.spatial, "impact is spatial");
-        assert_eq!(
-            settings.volume,
-            Volume::Decibels(request.volume_db),
-            "impact uses the request dB volume"
-        );
-    }
-    let drained = app.world().resource::<AudioState>();
-    assert!(drained.impact_requests.is_empty(), "requests drained");
+    engine.on_impacts(&requests, vehicle);
+    engine.mix_update(
+        &listener_at(Vec3::ZERO),
+        &vehicle_at(Vec3::ZERO),
+        &VehicleState::default(),
+        &VehicleInput::default(),
+        0.0,
+        DT,
+    );
     assert_eq!(
-        drained.impact_request_count,
-        requests.len(),
-        "counter is not reset"
+        engine.active_impact_voices(),
+        2,
+        "one synth voice per pending impact request"
     );
 
-    // A second update with an empty queue replays nothing.
-    app.update();
-    let repeated = app
-        .world_mut()
-        .query_filtered::<Entity, With<ImpactSound>>()
-        .iter(app.world())
-        .count();
-    assert_eq!(repeated, 2, "empty queue adds no impact entities");
+    let buffer_len = IMPACT_SAMPLE_RATE as usize;
+    let mut buffer = vec![0.0_f32; buffer_len + 512];
+    engine.render_into(&mut buffer, buffer_len + 512);
+    assert!(
+        max_abs(&buffer) > 0.01,
+        "synth impact mixes into the buffer: {}",
+        max_abs(&buffer)
+    );
+    assert!(
+        buffer
+            .iter()
+            .all(|sample| sample.is_finite() && sample.abs() <= 1.0),
+        "synth impact buffer is finite and clip-free"
+    );
+    assert_eq!(
+        engine.active_impact_voices(),
+        0,
+        "synth one-shots retire after their finite duration"
+    );
+}
 
-    // Absent impact handle: drain the queue without spawning.
-    let no_handle = AudioState {
-        impact_requests: vec![ImpactRequest {
+#[test]
+fn missing_sample_bank_drains_requests_and_renders_silence() {
+    let tuning = Tuning::default();
+    let engine = AudioEngine::new(&tuning, ENGINE_SYNTH_SAMPLE_RATE);
+    engine.set_state(AudioState {
+        engine_volume_db: tuning.skid_volume_db_off,
+        skid_volume_db: tuning.skid_volume_db_off,
+        synth_gain: 0.0,
+        ..Default::default()
+    });
+    let vehicle = starter_kit_racing::physics::BodyHandle(0);
+    engine.on_impacts(
+        &[ImpactEvent {
+            body: vehicle,
             relative_speed: 3.0,
-            volume_db: -10.0,
             point: Vec3::ZERO,
         }],
-        ..default()
-    };
-    let mut without_handle = impact_app(AssetHandles::default(), no_handle);
-    without_handle.update();
-    let count = without_handle
-        .world_mut()
-        .query_filtered::<Entity, With<ImpactSound>>()
-        .iter(without_handle.world())
-        .count();
-    assert_eq!(count, 0, "missing impact handle spawns nothing");
+        vehicle,
+    );
+    engine.mix_update(
+        &listener_at(Vec3::ZERO),
+        &vehicle_at(Vec3::ZERO),
+        &VehicleState::default(),
+        &VehicleInput::default(),
+        0.0,
+        DT,
+    );
     assert!(
-        without_handle
-            .world()
-            .resource::<AudioState>()
-            .impact_requests
-            .is_empty(),
-        "requests still drained when the handle is absent"
+        engine.state().impact_requests.is_empty(),
+        "requests still drain when the impact source is absent"
+    );
+    assert_eq!(
+        engine.active_impact_voices(),
+        0,
+        "missing impact sample spawns no voice"
+    );
+    let mut buffer = vec![0.0_f32; 512];
+    engine.render_into(&mut buffer, 512);
+    assert!(
+        max_abs(&buffer) < 1e-6,
+        "missing sample bank renders silence: {}",
+        max_abs(&buffer)
     );
 }
 
 #[test]
-fn spawn_vehicle_audio_spawns_spatial_loop_players_parented_to_model_root() {
-    let mut app = playback_app();
-    app.insert_resource(AudioState::default());
-    app.add_systems(Update, sync_synth_params);
-    app.finish();
-
-    let handles = sample_audio_handles(&mut app);
-    let root = app
-        .world_mut()
-        .spawn((Transform::default(), GlobalTransform::default()))
-        .id();
-    let _ = spawn_vehicle_audio(app.world_mut(), &handles, Some(root));
-
-    let sample: Vec<(Handle<AudioSource>, PlaybackSettings, Entity)> = app
-        .world_mut()
-        .query_filtered::<(&AudioPlayer<AudioSource>, &PlaybackSettings, &ChildOf), With<SampleEngineSound>>()
-        .iter(app.world())
-        .map(|(player, settings, child)| (player.0.clone(), *settings, child.parent()))
-        .collect();
-    assert_eq!(sample.len(), 1, "one sample engine player");
-    let (sample_handle, sample_settings, sample_parent) = &sample[0];
-    assert_eq!(
-        *sample_handle,
-        *handles.audio("engine").expect("engine sample handle"),
-        "sample engine uses the engine sample"
-    );
-    assert!(
-        matches!(sample_settings.mode, PlaybackMode::Loop),
-        "engine loops"
-    );
-    assert!(sample_settings.spatial, "engine is spatial");
-    assert_eq!(
-        sample_settings.volume,
-        Volume::Linear(0.0),
-        "engine starts silent until synced"
-    );
-    assert_eq!(*sample_parent, root, "engine is parented to the model root");
-
-    let skid: Vec<(Handle<AudioSource>, PlaybackSettings, Entity)> = app
-        .world_mut()
-        .query_filtered::<(&AudioPlayer<AudioSource>, &PlaybackSettings, &ChildOf), With<SkidSound>>()
-        .iter(app.world())
-        .map(|(player, settings, child)| (player.0.clone(), *settings, child.parent()))
-        .collect();
-    assert_eq!(skid.len(), 1, "one skid player");
-    let (skid_handle, skid_settings, skid_parent) = &skid[0];
-    assert_eq!(
-        *skid_handle,
-        *handles.audio("skid").expect("skid sample handle"),
-        "skid uses the skid sample"
-    );
-    assert!(
-        matches!(skid_settings.mode, PlaybackMode::Loop),
-        "skid loops"
-    );
-    assert!(skid_settings.spatial, "skid is spatial");
-    assert_eq!(*skid_parent, root, "skid is parented to the model root");
-
-    let synth: Vec<(Handle<EngineSynth>, PlaybackSettings, Entity)> = app
-        .world_mut()
-        .query_filtered::<(&AudioPlayer<EngineSynth>, &PlaybackSettings, &ChildOf), With<SynthEngineSound>>()
-        .iter(app.world())
-        .map(|(player, settings, child)| (player.0.clone(), *settings, child.parent()))
-        .collect();
-    assert_eq!(synth.len(), 1, "one synth player");
-    let (synth_handle, synth_settings, synth_parent) = &synth[0];
-    let synth_resource = app.world().resource::<EngineSynthHandle>().clone();
-    assert_eq!(
-        *synth_handle, synth_resource.handle,
-        "synth player plays the inserted synth handle"
-    );
-    assert!(
-        matches!(synth_settings.mode, PlaybackMode::Loop),
-        "synth loops"
-    );
-    assert!(synth_settings.spatial, "synth is spatial");
-    assert_eq!(
-        synth_settings.volume,
-        Volume::Linear(0.0),
-        "synth starts silent"
-    );
-    assert_eq!(*synth_parent, root, "synth is parented to the model root");
-    assert!(
-        app.world()
-            .resource::<Assets<EngineSynth>>()
-            .get(&synth_resource.handle)
-            .is_some(),
-        "synth asset was added to Assets<EngineSynth>"
-    );
-
-    // `sync_synth_params` forwards AudioState rpm/load into the shared atomic cell.
-    {
-        let mut state = app.world_mut().resource_mut::<AudioState>();
-        state.synth_rpm = 3456.0;
-        state.synth_load = 0.72;
-    }
-    app.update();
-    let params = app.world().resource::<EngineSynthHandle>();
-    assert!(
-        (params.params.rpm() - 3456.0).abs() < TOL,
-        "synth rpm forwarded: got {}",
-        params.params.rpm()
-    );
-    assert!(
-        (params.params.load() - 0.72).abs() < TOL,
-        "synth load forwarded: got {}",
-        params.params.load()
-    );
-    assert!(
-        EngineSynthParams::default().rpm() > 0.0,
-        "default params carry the idle rpm"
-    );
-}
-
-#[test]
-fn spawn_vehicle_audio_without_model_root_leaves_players_unparented() {
-    let mut app = playback_app();
-    let handles = sample_audio_handles(&mut app);
-    let _ = spawn_vehicle_audio(app.world_mut(), &handles, None);
-
-    let sample: Vec<Entity> = app
-        .world_mut()
-        .query_filtered::<Entity, With<SampleEngineSound>>()
-        .iter(app.world())
-        .collect();
-    let skid: Vec<Entity> = app
-        .world_mut()
-        .query_filtered::<Entity, With<SkidSound>>()
-        .iter(app.world())
-        .collect();
-    let synth: Vec<Entity> = app
-        .world_mut()
-        .query_filtered::<Entity, With<SynthEngineSound>>()
-        .iter(app.world())
-        .collect();
-    assert_eq!(sample.len(), 1, "one sample engine player");
-    assert_eq!(skid.len(), 1, "one skid player");
-    assert_eq!(synth.len(), 1, "one synth player");
-    for entity in sample.iter().chain(skid.iter()).chain(synth.iter()) {
-        assert!(
-            app.world().get::<ChildOf>(*entity).is_none(),
-            "no model root leaves the player unparented"
-        );
-        assert_eq!(
-            app.world()
-                .get::<Transform>(*entity)
-                .expect("player has a Transform")
-                .translation,
-            Vec3::ZERO,
-            "unparented players sit at the world origin"
-        );
-    }
-}
-
-/// T5 mode branch: `ImpactSoundMode::Synth` spawns procedural `ImpactSynth` one-shots from the
-/// seeded bank (and advances the variation cursor); `Sample` keeps the Godot `impact.ogg`
-/// sample behavior unchanged.
-#[test]
-fn impact_sound_mode_selects_sample_or_synth_one_shots() {
-    use starter_kit_racing::audio::impact::{
-        ImpactSoundMode, ImpactSynth, ImpactSynthBank, spawn_impact_assets,
-    };
-
+fn rendered_mix_never_exceeds_unity_even_with_all_voices_loud() {
     let tuning = Tuning::default();
-
-    // Synth mode with the bank: one ImpactSynth entity per request, handles picked from the bank.
-    let mut app = App::new();
-    app.add_plugins((MinimalPlugins, TransformPlugin));
-    app.insert_resource(Assets::<ImpactSynth>::default());
-    app.insert_resource(Assets::<AudioSource>::default());
-    app.insert_resource(tuning);
-    let handles = sample_audio_handles(&mut app);
-    app.insert_resource(handles);
-    app.insert_resource(ImpactSoundMode::Synth);
-    let bank = spawn_impact_assets(app.world_mut(), &tuning);
-    let expected_soft = bank.handles[0].clone();
-    let expected_hard = bank.handles[4].clone();
-    app.insert_resource(bank);
-
-    let requests = vec![
-        ImpactRequest {
-            relative_speed: 1.0,
-            volume_db: -12.5,
-            point: Vec3::new(1.0, 2.0, 3.0),
-        },
-        ImpactRequest {
-            relative_speed: 3.0,
-            volume_db: -4.0,
-            point: Vec3::new(4.0, 5.0, 6.0),
-        },
-    ];
-    app.insert_resource(AudioState {
-        impact_requests: requests.clone(),
-        impact_request_count: requests.len(),
-        ..default()
-    });
-    app.add_systems(Update, spawn_impact_sounds);
-    app.finish();
-    app.update();
-
-    let spawned: Vec<(Handle<ImpactSynth>, PlaybackSettings, Vec3)> = app
-        .world_mut()
-        .query_filtered::<(&AudioPlayer<ImpactSynth>, &PlaybackSettings, &Transform), With<ImpactSound>>()
-        .iter(app.world())
-        .map(|(player, settings, transform)| (player.0.clone(), *settings, transform.translation))
+    let engine = AudioEngine::new(&tuning, ENGINE_SYNTH_SAMPLE_RATE);
+    engine.set_samples(constant_bank(0.9));
+    engine.set_engine_mode(EngineSoundMode::Synth);
+    let mut state = AudioState {
+        engine_volume_db: 0.0,
+        engine_pitch: 1.5,
+        skid_volume_db: 0.0,
+        skid_pitch: 1.5,
+        synth_gain: 0.3,
+        synth_rpm: 6700.0,
+        synth_load: 1.0,
+        ..Default::default()
+    };
+    state.gear.rpm = 1.0;
+    engine.set_state(state);
+    let vehicle = starter_kit_racing::physics::BodyHandle(0);
+    let events: Vec<ImpactEvent> = (0..4)
+        .map(|_| ImpactEvent {
+            body: vehicle,
+            relative_speed: 6.0,
+            point: Vec3::ZERO,
+        })
         .collect();
-    assert_eq!(
-        spawned.len(),
-        2,
-        "one synth entity per pending impact request"
-    );
-    assert_eq!(
-        app.world_mut()
-            .query_filtered::<Entity, With<ImpactSound>>()
-            .iter(app.world())
-            .count(),
-        2,
-        "spawned impact entities carry the ImpactSound marker"
-    );
-    for (request, expected_handle) in requests.iter().zip([&expected_soft, &expected_hard]) {
-        let (handle, settings, _) = spawned
-            .iter()
-            .find(|(_, _, translation)| *translation == request.point)
-            .unwrap_or_else(|| panic!("synth impact at {:?} was spawned", request.point));
-        assert_eq!(
-            *handle, *expected_handle,
-            "bank picks soft then hard variation"
-        );
-        assert!(
-            matches!(settings.mode, PlaybackMode::Despawn),
-            "synth impact one-shot despawns"
-        );
-        assert!(settings.spatial, "synth impact is spatial");
-        assert_eq!(
-            settings.volume,
-            Volume::Decibels(request.volume_db),
-            "synth impact uses the request dB volume"
-        );
-    }
-    let bank_after = app.world().resource::<ImpactSynthBank>();
-    assert_eq!(
-        bank_after.next_variation, 2,
-        "bank cursor advanced per pick"
-    );
-    let drained = app.world().resource::<AudioState>();
-    assert!(drained.impact_requests.is_empty(), "requests drained");
-    assert_eq!(drained.impact_request_count, 2, "counter is not reset");
-
-    // Empty queue on the next update spawns no additional entity.
-    app.update();
-    let count = app
-        .world_mut()
-        .query_filtered::<Entity, With<ImpactSound>>()
-        .iter(app.world())
-        .count();
-    assert_eq!(count, 2, "empty queue adds no synth impact entities");
-
-    // Sample mode (default): the sample handle path stays unchanged and does not advance the bank.
-    let mut sample_app = App::new();
-    sample_app.add_plugins((MinimalPlugins, TransformPlugin));
-    sample_app.insert_resource(Assets::<ImpactSynth>::default());
-    sample_app.insert_resource(Assets::<AudioSource>::default());
-    sample_app.insert_resource(tuning);
-    let sample_handles = sample_audio_handles(&mut sample_app);
-    let impact_handle = sample_handles
-        .audio("impact")
-        .expect("impact sample handle")
-        .clone();
-    sample_app.insert_resource(sample_handles);
-    sample_app.insert_resource(ImpactSoundMode::Sample);
-    let sample_bank = spawn_impact_assets(sample_app.world_mut(), &tuning);
-    sample_app.insert_resource(sample_bank);
-    sample_app.insert_resource(AudioState {
-        impact_requests: requests.clone(),
-        impact_request_count: requests.len(),
-        ..default()
-    });
-    sample_app.add_systems(Update, spawn_impact_sounds);
-    sample_app.finish();
-    sample_app.update();
-
-    let sample_spawned: Vec<(Handle<AudioSource>, PlaybackSettings, Vec3)> = sample_app
-        .world_mut()
-        .query_filtered::<(&AudioPlayer<AudioSource>, &PlaybackSettings, &Transform), With<ImpactSound>>()
-        .iter(sample_app.world())
-        .map(|(player, settings, transform)| (player.0.clone(), *settings, transform.translation))
-        .collect();
-    assert_eq!(
-        sample_spawned.len(),
-        2,
-        "sample mode spawns one per request"
-    );
-    for request in &requests {
-        let (handle, settings, _) = sample_spawned
-            .iter()
-            .find(|(_, _, translation)| *translation == request.point)
-            .unwrap_or_else(|| panic!("sample impact at {:?} was spawned", request.point));
-        assert_eq!(*handle, impact_handle, "sample mode uses impact.ogg handle");
-        assert!(
-            matches!(settings.mode, PlaybackMode::Despawn),
-            "sample impact one-shot despawns"
-        );
-        assert!(settings.spatial, "sample impact is spatial");
-        assert_eq!(
-            settings.volume,
-            Volume::Decibels(request.volume_db),
-            "sample impact uses the request dB volume"
-        );
-    }
-    assert_eq!(
-        sample_app
-            .world()
-            .resource::<ImpactSynthBank>()
-            .next_variation,
-        0,
-        "sample mode leaves the synth bank cursor untouched"
-    );
-    assert_eq!(
-        sample_app
-            .world_mut()
-            .query_filtered::<Entity, With<ImpactSound>>()
-            .iter(sample_app.world())
-            .count(),
-        2,
-        "sample mode spawns no synth entities"
+    engine.on_impacts(&events, vehicle);
+    engine.mix_update(
+        &listener_at(Vec3::ZERO),
+        &vehicle_at(Vec3::ZERO),
+        &VehicleState::default(),
+        &VehicleInput::default(),
+        0.0,
+        DT,
     );
 
-    // Synth mode without a bank degrades gracefully: requests drain, nothing spawns.
-    let mut no_bank_app = App::new();
-    no_bank_app.add_plugins((MinimalPlugins, TransformPlugin));
-    no_bank_app.insert_resource(tuning);
-    no_bank_app.insert_resource(AssetHandles::default());
-    no_bank_app.insert_resource(ImpactSoundMode::Synth);
-    no_bank_app.insert_resource(AudioState {
-        impact_requests: requests,
-        ..default()
-    });
-    no_bank_app.add_systems(Update, spawn_impact_sounds);
-    no_bank_app.finish();
-    no_bank_app.update();
-    assert_eq!(
-        no_bank_app
-            .world_mut()
-            .query_filtered::<Entity, With<ImpactSound>>()
-            .iter(no_bank_app.world())
-            .count(),
-        0,
-        "synth mode without a bank spawns nothing"
+    let frames = 8192;
+    let mut buffer = vec![0.0_f32; frames];
+    engine.render_into(&mut buffer, frames);
+    assert!(
+        buffer.iter().all(|sample| sample.is_finite()),
+        "mix buffer is finite"
     );
     assert!(
-        no_bank_app
-            .world()
-            .resource::<AudioState>()
-            .impact_requests
-            .is_empty(),
-        "synth mode without a bank still drains requests"
+        max_abs(&buffer) <= 1.0,
+        "mix stays inside [-1, 1] no clipping: peak {}",
+        max_abs(&buffer)
+    );
+    assert!(rms(&buffer) > 0.01, "loud mix is audible");
+}
+
+#[test]
+fn skid_sample_voice_renders_with_its_pitch_and_volume() {
+    let tuning = Tuning::default();
+    let engine = AudioEngine::new(&tuning, ENGINE_SYNTH_SAMPLE_RATE);
+    // A 64-frame loop of a sine exposed at index 0..64.
+    let skid: Vec<f32> = (0..64)
+        .map(|i| (TAU * i as f32 / 64.0).sin() * 0.5)
+        .collect();
+    engine.set_samples(SampleBank {
+        engine: Sample::new(vec![0.0; 64], IMPACT_SAMPLE_RATE),
+        engine_motorcycle: Sample::new(vec![0.0; 64], IMPACT_SAMPLE_RATE),
+        impact: Sample::new(vec![0.0; 64], IMPACT_SAMPLE_RATE),
+        skid: Sample::new(skid, IMPACT_SAMPLE_RATE),
+    });
+    engine.set_state(AudioState {
+        engine_volume_db: tuning.skid_volume_db_off,
+        skid_volume_db: -6.0,
+        skid_pitch: 2.0,
+        synth_gain: 0.0,
+        ..Default::default()
+    });
+    let mut buffer = vec![0.0_f32; 1024];
+    engine.render_into(&mut buffer, 1024);
+    assert!(
+        rms(&buffer) > 0.001,
+        "skid sample voice renders while audible: {}",
+        rms(&buffer)
+    );
+    assert!(max_abs(&buffer) <= 1.0, "skid sample stays bounded");
+    assert_eq!(
+        engine.state().skid_pitch,
+        2.0,
+        "skid playback step follows the pitch remap"
     );
 }

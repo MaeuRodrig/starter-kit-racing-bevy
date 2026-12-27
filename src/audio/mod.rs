@@ -1,28 +1,41 @@
-//! Engine-free audio formulas for M7 (S1, S3, S5, S6, S7, S8).
+//! Engine-free audio formulas and the buffer-rendered mixer for the macroquad port
+//! (plan §3.6, §4 R7).
 //!
-//! This module contains only pure math: no physics backend, no Bevy systems, no audio device.
-//! Sample volume/pitch remaps follow Godot `origin/kit-Racing-godot/scripts/vehicle.gd:149-196`;
-//! the 3-gear model and synth parameter mapping follow JS `origin/kit-Racing-js/js/Audio.js`.
-//! Tuning values come from `crate::config::Tuning` so tuning a value changes `config.rs` only.
+//! Sample volume/pitch remaps follow Godot `vehicle.gd:149-196`; the 3-gear model and synth
+//! parameter mapping follow JS `Audio.js`; the procedural synth cores live in
+//! [`engine_synth`] and [`impact`]. The mixer renders into caller-owned buffers through
+//! [`AudioEngine::render_into`] (tests run headless, no device), while [`output`] opens the single
+//! `cpal` output stream in the windowed loop. Tuning values come from
+//! [`crate::config::Tuning`] so tuning a value changes `config.rs` only.
 
 pub mod engine_synth;
 pub mod impact;
+pub mod output;
 
-use std::sync::Arc;
+use std::f32::consts::PI;
+use std::fs;
+use std::io::Cursor;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use bevy::audio::{
-    AudioPlayer, AudioSinkPlayback, AudioSource, PlaybackMode, PlaybackSettings, SpatialAudioSink,
-    Volume,
-};
-use bevy::prelude::*;
-
-use self::engine_synth::{ENGINE_SYNTH_SAMPLE_RATE, EngineSynth, EngineSynthParams};
-use self::impact::{ImpactSoundMode, ImpactSynth, ImpactSynthBank};
+use self::engine_synth::{EngineSynthParams, EngineSynthVoice};
+use self::impact::{ImpactSoundMode, ImpactSynthBank};
 use crate::config::Tuning;
-use crate::physics::{ImpactQueue, take_impacts};
-use crate::scene_assets::AssetHandles;
+use crate::gfx::assets::audio_path;
+use crate::math::{Transform, Vec3};
+use crate::physics::{BodyHandle, ImpactEvent};
 use crate::vehicle::visuals::drift_intensity;
-use crate::vehicle::{BodyTilt, VehicleBody, VehicleInput, VehicleState};
+use crate::vehicle::{VehicleInput, VehicleState};
+
+/// Default unit size in metres for inverse-distance spatial attenuation (Godot
+/// `AudioStreamPlayer3D` default `unit_size = 10`).
+pub const SPATIAL_UNIT_SIZE: f32 = 10.0;
+
+/// Default output sample rate for headless renders and the fallback before a device is opened.
+pub const DEFAULT_SAMPLE_RATE: u32 = 44_100;
+
+/// Number of pooled one-shot impact voices mixed concurrently (no allocation in the callback).
+const IMPACT_VOICE_POOL: usize = 8;
 
 /// Linear interpolation matching Godot `lerp(from, to, weight) = from + (to - from) * weight`.
 fn lerp(from: f32, to: f32, weight: f32) -> f32 {
@@ -52,7 +65,7 @@ pub fn engine_speed_factor(speed: f32) -> f32 {
 }
 
 /// Godot throttle factor: `clamp(abs(input.z), 0.0, 1.0)` (`vehicle.gd:152`).
-/// `input.z` is `VehicleInput.throttle` (S8).
+/// `input.z` is `VehicleInput.throttle`.
 #[must_use]
 pub fn engine_throttle_factor(throttle: f32) -> f32 {
     throttle.abs().clamp(0.0, 1.0)
@@ -178,6 +191,18 @@ pub fn impact_volume_db(relative_speed: f32, tuning: &Tuning) -> f32 {
 #[must_use]
 pub fn is_audible(distance: f32, tuning: &Tuning) -> bool {
     distance.abs() <= tuning.audio_max_distance
+}
+
+/// Inverse-distance spatial attenuation derived from the listener distance (Godot
+/// `AudioStreamPlayer3D` default `unit_size = 10`): unity within 10 m, `10 / distance` beyond,
+/// and silent past `Tuning::audio_max_distance` (the off-screen gate).
+#[must_use]
+pub fn distance_attenuation(distance: f32, tuning: &Tuning) -> f32 {
+    if !is_audible(distance, tuning) {
+        return 0.0;
+    }
+    let d = distance.abs().max(SPATIAL_UNIT_SIZE);
+    SPATIAL_UNIT_SIZE / d
 }
 
 /// JS `Audio.js:24-30` `distanceCutoff(distance)`:
@@ -313,15 +338,10 @@ pub fn synth_gain_step(current: f32, target: f32, delta: f32, tuning: &Tuning) -
 }
 
 // ---------------------------------------------------------------------------
-// Runtime audio state and pure-state update systems (plan §3.3 `EngineAudioState`)
+// Runtime audio state (pure data) and engine/skid/impact mode selection
 // ---------------------------------------------------------------------------
 
-/// Game-owned audio listener marker; T4 attaches it to the follow camera beside Bevy's
-/// `SpatialListener`. [`update_listener_distance`] reads its `GlobalTransform`.
-#[derive(Component)]
-pub struct AudioListener;
-
-/// One pending impact one-shot request produced from an [`ImpactEvent`](crate::physics::ImpactEvent).
+/// One pending impact one-shot request produced from an [`ImpactEvent`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ImpactRequest {
     /// Relative contact speed in m/s (`ImpactEvent::relative_speed`).
@@ -332,9 +352,9 @@ pub struct ImpactRequest {
     pub point: Vec3,
 }
 
-/// Runtime audio state shared by the update systems and (in T4) the playback systems; the
-/// plan's `EngineAudioState` resource (§3.3). Pure data: no audio handles or device types.
-#[derive(Resource, Debug, Clone, PartialEq)]
+/// Runtime audio state shared by the update step and the mixer voices; pure data: no audio
+/// handles or device types.
+#[derive(Debug, Clone, PartialEq)]
 pub struct AudioState {
     /// Current engine sample volume in dB (Godot `EngineSound.volume_db`).
     pub engine_volume_db: f32,
@@ -352,11 +372,11 @@ pub struct AudioState {
     pub synth_rpm: f32,
     /// Procedural engine synth load parameter (0..1, cut to 0 during shifts).
     pub synth_load: f32,
-    /// Distance in metres from the vehicle body to the audio listener.
+    /// Distance in metres from the vehicle to the audio listener.
     pub listener_distance: f32,
     /// Off-screen gate: false beyond [`Tuning::audio_max_distance`]; all audible outputs are muted.
     pub audible: bool,
-    /// Pending impact one-shot requests collected from the drained impact queue.
+    /// Pending impact one-shot requests collected from the drained impact events.
     pub impact_requests: Vec<ImpactRequest>,
     /// Total number of impact requests produced by the audio systems.
     pub impact_request_count: usize,
@@ -385,172 +405,15 @@ impl Default for AudioState {
     }
 }
 
-/// Computes the vehicle-to-listener distance and audibility gate. Runs before the audio update
-/// systems. No listener means the vehicle is audible at distance 0; no vehicle body keeps the
-/// current state.
-pub fn update_listener_distance(
-    vehicles: Query<&Transform, With<VehicleBody>>,
-    listeners: Query<&GlobalTransform, With<AudioListener>>,
-    tuning: Res<Tuning>,
-    mut audio: ResMut<AudioState>,
-) {
-    let Some(vehicle) = vehicles.iter().next() else {
-        return;
-    };
-    let Some(listener) = listeners.iter().next() else {
-        audio.listener_distance = 0.0;
-        audio.audible = true;
-        return;
-    };
-    let distance = vehicle.translation.distance(listener.translation());
-    audio.listener_distance = distance;
-    audio.audible = is_audible(distance, &tuning);
-}
-
-/// Advances the engine/skid/synth state from the shared [`VehicleState`], [`VehicleInput`] and
-/// the first [`BodyTilt`] lean. Reads only gameplay state, so both controller styles produce
-/// identical audio. When [`AudioState::audible`] is false the audible outputs are forced silent
-/// while the 3-gear model keeps stepping.
-pub fn update_engine_audio(
-    time: Res<Time>,
-    tuning: Res<Tuning>,
-    input: Res<VehicleInput>,
-    vehicles: Query<&VehicleState, With<VehicleBody>>,
-    tilts: Query<&BodyTilt>,
-    mut audio: ResMut<AudioState>,
-) {
-    let Some(state) = vehicles.iter().next() else {
-        return;
-    };
-    let lean = tilts.iter().next().map(|tilt| tilt.lean).unwrap_or(0.0);
-    let delta = time.delta_secs();
-    let throttle = input.throttle;
-
-    let engine_volume_target = engine_volume_db_target(state.speed, throttle, &tuning);
-    let engine_pitch_target = engine_pitch_target(state.speed, throttle, &tuning);
-    let next_engine_volume =
-        engine_volume_db_step(audio.engine_volume_db, engine_volume_target, delta, &tuning);
-    let next_engine_pitch =
-        engine_pitch_step(audio.engine_pitch, engine_pitch_target, delta, &tuning);
-
-    let intensity = drift_intensity(state, lean, &tuning);
-    let skid_volume_target = skid_volume_db_target(intensity, &tuning);
-    let skid_pitch_target = skid_pitch_target(state.speed, &tuning);
-    let next_skid_volume =
-        skid_volume_db_step(audio.skid_volume_db, skid_volume_target, delta, &tuning);
-    let next_skid_pitch = skid_pitch_step(audio.skid_pitch, skid_pitch_target, &tuning);
-
-    step_gear_model(&mut audio.gear, delta, state.speed, throttle, &tuning);
-    let next_synth_rpm = synth_rpm(&audio.gear, &tuning);
-    let next_synth_load = synth_load(&audio.gear, gear_model_load(throttle), &tuning);
-    let synth_gain_target = synth_gain_target(state.speed, throttle, &tuning);
-    let next_synth_gain = synth_gain_step(audio.synth_gain, synth_gain_target, delta, &tuning);
-
-    audio.engine_volume_db = next_engine_volume;
-    audio.engine_pitch = next_engine_pitch;
-    audio.skid_volume_db = next_skid_volume;
-    audio.skid_pitch = next_skid_pitch;
-    audio.synth_rpm = next_synth_rpm;
-    audio.synth_load = next_synth_load;
-    audio.synth_gain = next_synth_gain;
-
-    if !audio.audible {
-        audio.engine_volume_db = tuning.skid_volume_db_off;
-        audio.skid_volume_db = tuning.skid_volume_db_off;
-        audio.synth_gain = 0.0;
-    }
-}
-
-/// Drains the fixed-step [`ImpactQueue`] and turns each vehicle contact into one pending
-/// [`ImpactRequest`] while audible (Godot `_on_sphere_body_entered` only fires for the player
-/// vehicle). Contacts of other bodies are ignored; off-screen or body-less worlds drain and drop.
-pub fn collect_impact_sounds(
-    mut queue: ResMut<ImpactQueue>,
-    tuning: Res<Tuning>,
-    vehicles: Query<Entity, With<VehicleBody>>,
-    mut audio: ResMut<AudioState>,
-) {
-    let events = take_impacts(&mut queue);
-    if events.is_empty() {
-        return;
-    }
-    let Some(vehicle) = vehicles.iter().next() else {
-        return;
-    };
-    if !audio.audible {
-        return;
-    }
-    for event in events {
-        if event.body != vehicle {
-            continue;
-        }
-        audio.impact_requests.push(ImpactRequest {
-            relative_speed: event.relative_speed,
-            volume_db: impact_volume_db(event.relative_speed, &tuning),
-            point: event.point,
-        });
-        audio.impact_request_count += 1;
-    }
-}
-
-/// M7 audio runtime plugin: initializes [`AudioState`] and registers the pure-state audio systems
-/// in `Update` (listener distance first, then engine/skid/synth and impact collection).
-pub struct VehicleAudioPlugin;
-
-impl Plugin for VehicleAudioPlugin {
-    fn build(&self, app: &mut App) {
-        app.init_resource::<AudioState>();
-        app.add_systems(
-            Update,
-            (
-                update_listener_distance,
-                update_engine_audio,
-                collect_impact_sounds,
-            )
-                .chain(),
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// M7 T4 sample playback wiring (plan §3.3, §5 M7)
-// ---------------------------------------------------------------------------
-
-/// Marker for the Godot `EngineSound` spatial loop player fed by `engine.ogg`.
-#[derive(Component)]
-pub struct SampleEngineSound;
-
-/// Marker for the procedural engine synth spatial loop player (plan §5 M7).
-#[derive(Component)]
-pub struct SynthEngineSound;
-
-/// Marker for the Godot `ScreechSound` spatial loop player fed by `skid.ogg`.
-#[derive(Component)]
-pub struct SkidSound;
-
-/// Marker for a one-shot impact entity spawned from an [`ImpactRequest`] (Godot `ImpactSound`).
-#[derive(Component)]
-pub struct ImpactSound;
-
 /// Which engine source is audible: the Godot sample loop is the default; `Synth` mutes the sample
-/// player and drives the procedural [`EngineSynth`] source instead (plan §5 M7 acceptance).
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// player and drives the procedural synth voice instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EngineSoundMode {
     /// Godot `EngineSound` sample playback (`engine.ogg`), the default.
     #[default]
     Sample,
     /// Procedural `EngineWorklet.js` synth replaces the sample engine.
     Synth,
-}
-
-/// Shared synth control cell and asset handle: the playback systems write the atomic RPM/load via
-/// [`sync_synth_params`] and the streaming decoder reads them once per 128-sample block.
-#[derive(Resource, Clone)]
-pub struct EngineSynthHandle {
-    /// Shared atomic RPM/load cell read by the `EngineSynth` decoder.
-    pub params: Arc<EngineSynthParams>,
-    /// Handle to the spawned `EngineSynth` asset.
-    pub handle: Handle<EngineSynth>,
 }
 
 /// Engine sample volume in dB for the active [`EngineSoundMode`]. `Sample` uses the state's
@@ -583,185 +446,596 @@ pub fn synth_engine_gain(mode: EngineSoundMode, state: &AudioState) -> f32 {
     }
 }
 
-fn spatial_loop_settings() -> PlaybackSettings {
-    PlaybackSettings {
-        mode: PlaybackMode::Loop,
-        spatial: true,
-        volume: Volume::Linear(0.0),
-        ..PlaybackSettings::ONCE
-    }
+// ---------------------------------------------------------------------------
+// Decoded OGG sample bank (lewton Vorbis decode, mono downmix)
+// ---------------------------------------------------------------------------
+
+/// One decoded mono OGG sample: sample storage shared across voice references and the source
+/// sample rate used to convert a pitch scale into an output-frame step.
+#[derive(Debug, Clone)]
+pub struct Sample {
+    /// Decoded mono `f32` frames (all channels averaged to mono).
+    pub samples: Arc<[f32]>,
+    /// Native sample rate of the decoded stream in Hz.
+    pub sample_rate: u32,
 }
 
-fn spawn_audio_entity(
-    world: &mut World,
-    model_root: Option<Entity>,
-    bundle: impl Bundle,
-) -> Entity {
-    let mut entity = world.spawn(bundle);
-    if let Some(root) = model_root {
-        entity.insert(ChildOf(root));
-    }
-    entity.id()
-}
-
-/// Startup spawn helper for M7 playback: spawns the spatial loop players for the sample engine
-/// (`engine.ogg`, [`SampleEngineSound`]), skid (`skid.ogg`, [`SkidSound`]) and the procedural
-/// synth ([`SynthEngineSound`]), and inserts the shared [`EngineSynthHandle`] resource.
-///
-/// Requires `Assets<EngineSynth>` initialized: the app registers the custom streaming source with
-/// `App::add_audio_source::<EngineSynth>()` before `Startup`. When `model_root` is `Some` the three
-/// players are parented under it so their `GlobalTransform`s follow the vehicle model; `None`
-/// leaves them at the world origin. Returns the parent anchor used (`model_root`).
-pub fn spawn_vehicle_audio(
-    world: &mut World,
-    handles: &AssetHandles,
-    model_root: Option<Entity>,
-) -> Option<Entity> {
-    if let Some(handle) = handles.audio("engine") {
-        spawn_audio_entity(
-            world,
-            model_root,
-            (
-                AudioPlayer::<AudioSource>(handle.clone()),
-                spatial_loop_settings(),
-                SampleEngineSound,
-                Transform::default(),
-            ),
-        );
-    }
-    if let Some(handle) = handles.audio("skid") {
-        spawn_audio_entity(
-            world,
-            model_root,
-            (
-                AudioPlayer::<AudioSource>(handle.clone()),
-                spatial_loop_settings(),
-                SkidSound,
-                Transform::default(),
-            ),
-        );
-    }
-
-    let params = Arc::new(EngineSynthParams::default());
-    let synth = EngineSynth::new(Arc::clone(&params), ENGINE_SYNTH_SAMPLE_RATE);
-    let synth_handle = world.resource_mut::<Assets<EngineSynth>>().add(synth);
-    spawn_audio_entity(
-        world,
-        model_root,
-        (
-            AudioPlayer::<EngineSynth>(synth_handle.clone()),
-            spatial_loop_settings(),
-            SynthEngineSound,
-            Transform::default(),
-        ),
-    );
-    world.insert_resource(EngineSynthHandle {
-        params,
-        handle: synth_handle,
-    });
-    model_root
-}
-
-/// Syncs the sample engine `SpatialAudioSink` with [`AudioState`] using the active mode's
-/// volume/speed selection. No-op when no sink exists (headless / no audio device).
-pub fn sync_sample_engine_sink(
-    mode: Res<EngineSoundMode>,
-    tuning: Res<Tuning>,
-    audio: Res<AudioState>,
-    mut sinks: Query<&mut SpatialAudioSink, With<SampleEngineSound>>,
-) {
-    for mut sink in &mut sinks {
-        sink.set_volume(Volume::Decibels(sample_engine_volume_db(
-            *mode, &audio, &tuning,
-        )));
-        sink.set_speed(sample_engine_speed(*mode, &audio));
-    }
-}
-
-/// Syncs the skid `SpatialAudioSink` with [`AudioState`] skid dB/pitch. No-op when no sink exists.
-pub fn sync_skid_sink(
-    audio: Res<AudioState>,
-    _tuning: Res<Tuning>,
-    mut sinks: Query<&mut SpatialAudioSink, With<SkidSound>>,
-) {
-    for mut sink in &mut sinks {
-        sink.set_volume(Volume::Decibels(audio.skid_volume_db));
-        sink.set_speed(audio.skid_pitch);
-    }
-}
-
-/// Syncs the synth `SpatialAudioSink` with the active mode's linear gain at unit speed. No-op when
-/// no sink exists.
-pub fn sync_synth_sink(
-    mode: Res<EngineSoundMode>,
-    audio: Res<AudioState>,
-    mut sinks: Query<&mut SpatialAudioSink, With<SynthEngineSound>>,
-) {
-    for mut sink in &mut sinks {
-        sink.set_volume(Volume::Linear(synth_engine_gain(*mode, &audio)));
-        sink.set_speed(1.0);
-    }
-}
-
-/// Forwards [`AudioState`] synth RPM/load into the shared atomic [`EngineSynthParams`] cell read
-/// by the streaming decoder.
-pub fn sync_synth_params(handle: Res<EngineSynthHandle>, audio: Res<AudioState>) {
-    handle.params.set_rpm(audio.synth_rpm);
-    handle.params.set_load(audio.synth_load);
-}
-
-/// Spawns one one-shot spatial impact entity per pending [`ImpactRequest`] and drains the queue
-/// (Godot `_on_sphere_body_entered` one-shot). In the default [`ImpactSoundMode::Sample`] mode
-/// the entity plays the `impact.ogg` sample; in [`ImpactSoundMode::Synth`] mode it plays the next
-/// procedural [`ImpactSynth`] from the [`ImpactSynthBank`] bank. Nothing is spawned when the
-/// selected source is unavailable (missing sample handle or missing synth bank) and in Synth mode
-/// without a bank, but the queue still drains so requests are consumed exactly once.
-pub fn spawn_impact_sounds(
-    mut commands: Commands,
-    handles: Res<AssetHandles>,
-    mut audio: ResMut<AudioState>,
-    _vehicles: Query<&Transform, With<VehicleBody>>,
-    mode: Option<Res<ImpactSoundMode>>,
-    mut bank: Option<ResMut<ImpactSynthBank>>,
-    tuning: Option<Res<Tuning>>,
-) {
-    let mode = mode.as_deref().copied().unwrap_or_default();
-    let tuning = tuning.as_deref().copied().unwrap_or_default();
-    let impact_handle = handles.audio("impact").cloned();
-    for request in audio.impact_requests.drain(..) {
-        match mode {
-            ImpactSoundMode::Sample => {
-                let Some(impact_handle) = &impact_handle else {
-                    continue;
-                };
-                commands.spawn((
-                    AudioPlayer::<AudioSource>(impact_handle.clone()),
-                    impact_one_shot_settings(request.volume_db),
-                    ImpactSound,
-                    Transform::from_translation(request.point),
-                ));
-            }
-            ImpactSoundMode::Synth => {
-                let Some(bank) = bank.as_deref_mut() else {
-                    continue;
-                };
-                let handle = bank.handle_for(request.relative_speed, &tuning);
-                commands.spawn((
-                    AudioPlayer::<ImpactSynth>(handle),
-                    impact_one_shot_settings(request.volume_db),
-                    ImpactSound,
-                    Transform::from_translation(request.point),
-                ));
-            }
+impl Sample {
+    /// Wraps decoded mono samples and their source sample rate.
+    #[must_use]
+    pub fn new(samples: Vec<f32>, sample_rate: u32) -> Self {
+        Self {
+            samples: Arc::from(samples),
+            sample_rate: sample_rate.max(1),
         }
     }
 }
 
-fn impact_one_shot_settings(volume_db: f32) -> PlaybackSettings {
-    PlaybackSettings {
-        mode: PlaybackMode::Despawn,
-        spatial: true,
-        volume: Volume::Decibels(volume_db),
-        ..PlaybackSettings::ONCE
+/// The four shipped OGG samples decoded once at load (`engine`, `engine-motorcycle`, `impact`,
+/// `skid`).
+#[derive(Debug, Clone)]
+pub struct SampleBank {
+    pub engine: Sample,
+    pub engine_motorcycle: Sample,
+    pub impact: Sample,
+    pub skid: Sample,
+}
+
+impl SampleBank {
+    /// Decodes all four `assets/audio/*.ogg` samples under `assets_root`.
+    pub fn load(assets_root: &Path) -> Result<Self, String> {
+        let load = |name: &str| -> Result<Sample, String> {
+            let path = assets_root.join(audio_path(name));
+            let bytes =
+                fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
+            decode_ogg(&bytes).map_err(|error| format!("decode {}: {error}", path.display()))
+        };
+        Ok(Self {
+            engine: load("engine")?,
+            engine_motorcycle: load("engine-motorcycle")?,
+            impact: load("impact")?,
+            skid: load("skid")?,
+        })
+    }
+}
+
+/// Decodes an OGG Vorbis byte stream into a mono `f32` [`Sample`] (channels are averaged).
+///
+/// Uses `lewton` 0.10.2 because symphonia 0.6.1 as configured with only its `vorbis` feature
+/// decodes packets but ships no OGG container demuxer.
+pub fn decode_ogg(bytes: &[u8]) -> Result<Sample, String> {
+    let cursor = Cursor::new(bytes);
+    let mut reader = lewton::inside_ogg::OggStreamReader::new(cursor)
+        .map_err(|error| format!("read ogg headers: {error}"))?;
+    let sample_rate = reader.ident_hdr.audio_sample_rate;
+    let mut mono: Vec<f32> = Vec::new();
+    loop {
+        let packet = reader
+            .read_dec_packet_generic::<Vec<Vec<f32>>>()
+            .map_err(|error| format!("decode vorbis packet: {error}"))?;
+        let Some(channels) = packet else {
+            break;
+        };
+        if channels.is_empty() {
+            continue;
+        }
+        if channels.len() == 1 {
+            mono.extend_from_slice(&channels[0]);
+        } else {
+            let frames = channels.iter().map(Vec::len).min().unwrap_or(0);
+            let channel_count = channels.len() as f32;
+            for frame in 0..frames {
+                let mut sum = 0.0_f32;
+                for channel in &channels {
+                    sum += channel[frame];
+                }
+                mono.push(sum / channel_count);
+            }
+        }
+    }
+    if mono.is_empty() {
+        return Err("ogg stream decoded no samples".to_owned());
+    }
+    Ok(Sample::new(mono, sample_rate))
+}
+
+// ---------------------------------------------------------------------------
+// Buffer-rendered mixer (`cpal` callback / headless tests)
+// ---------------------------------------------------------------------------
+
+/// Pooled one-shot impact voice: a shared sample pointer and a fractional playback position.
+struct ImpactVoice {
+    samples: Arc<[f32]>,
+    sample_rate: u32,
+    position: f64,
+    gain: f32,
+    spatial_gain: f32,
+    active: bool,
+}
+
+impl ImpactVoice {
+    fn empty() -> Self {
+        Self {
+            samples: Arc::from(Vec::<f32>::new()),
+            sample_rate: 1,
+            position: 0.0,
+            gain: 0.0,
+            spatial_gain: 0.0,
+            active: false,
+        }
+    }
+}
+
+/// All mutable mixer state; protected by [`AudioEngine`]'s mutex so the `cpal` callback and the
+/// game loop share one engine without separate threads or per-voice allocations.
+pub(crate) struct AudioEngineInner {
+    tuning: Tuning,
+    sample_rate: u32,
+    state: AudioState,
+    engine_mode: EngineSoundMode,
+    impact_mode: ImpactSoundMode,
+    listener_position: Vec3,
+    samples: Option<SampleBank>,
+    engine_position: f64,
+    skid_position: f64,
+    engine_lp: f32,
+    distance_lp_coeff: f32,
+    synth_params: Arc<EngineSynthParams>,
+    synth: EngineSynthVoice,
+    impact_voices: Vec<ImpactVoice>,
+    next_impact_voice: usize,
+    impact_bank: Option<ImpactSynthBank>,
+}
+
+impl AudioEngineInner {
+    fn new(tuning: &Tuning, sample_rate: u32, samples: Option<SampleBank>) -> Self {
+        let sample_rate = sample_rate.max(1);
+        let mut state = AudioState::default();
+        state.skid_volume_db = tuning.skid_volume_db_off;
+        state.synth_gain = tuning.synth_gain_min;
+        state.synth_rpm = synth_rpm(&state.gear, tuning);
+        state.synth_load = 0.0;
+        let synth_params = Arc::new(EngineSynthParams::new(state.synth_rpm, state.synth_load));
+        let synth = EngineSynthVoice::new(Arc::clone(&synth_params), sample_rate);
+        let distance_lp_coeff = lowpass_coeff(distance_cutoff(0.0), sample_rate);
+        Self {
+            tuning: *tuning,
+            sample_rate,
+            state,
+            engine_mode: EngineSoundMode::default(),
+            impact_mode: ImpactSoundMode::default(),
+            listener_position: Vec3::ZERO,
+            samples,
+            engine_position: 0.0,
+            skid_position: 0.0,
+            engine_lp: 0.0,
+            distance_lp_coeff,
+            synth_params,
+            synth,
+            impact_voices: (0..IMPACT_VOICE_POOL)
+                .map(|_| ImpactVoice::empty())
+                .collect(),
+            next_impact_voice: 0,
+            impact_bank: None,
+        }
+    }
+
+    fn update_lp_coeff(&mut self) {
+        let cutoff = distance_cutoff(self.state.listener_distance);
+        self.distance_lp_coeff = lowpass_coeff(cutoff, self.sample_rate);
+    }
+
+    fn sync_synth_params(&self) {
+        self.synth_params.set_rpm(self.state.synth_rpm);
+        self.synth_params.set_load(self.state.synth_load);
+    }
+
+    fn update_listener(&mut self, listener: &Transform, vehicle_position: Vec3) {
+        let distance = listener.translation.distance(vehicle_position);
+        self.listener_position = listener.translation;
+        self.state.listener_distance = distance;
+        self.state.audible = is_audible(distance, &self.tuning);
+        self.update_lp_coeff();
+    }
+
+    fn update_engine(&mut self, state: &VehicleState, input: &VehicleInput, lean: f32, delta: f32) {
+        let tuning = self.tuning;
+        let throttle = input.throttle;
+
+        let engine_volume_target = engine_volume_db_target(state.speed, throttle, &tuning);
+        let engine_pitch_target = engine_pitch_target(state.speed, throttle, &tuning);
+        let next_engine_volume = engine_volume_db_step(
+            self.state.engine_volume_db,
+            engine_volume_target,
+            delta,
+            &tuning,
+        );
+        let next_engine_pitch =
+            engine_pitch_step(self.state.engine_pitch, engine_pitch_target, delta, &tuning);
+
+        let intensity = drift_intensity(state, lean, &tuning);
+        let skid_volume_target = skid_volume_db_target(intensity, &tuning);
+        let skid_pitch_target = skid_pitch_target(state.speed, &tuning);
+        let next_skid_volume = skid_volume_db_step(
+            self.state.skid_volume_db,
+            skid_volume_target,
+            delta,
+            &tuning,
+        );
+        let next_skid_pitch = skid_pitch_step(self.state.skid_pitch, skid_pitch_target, &tuning);
+
+        step_gear_model(&mut self.state.gear, delta, state.speed, throttle, &tuning);
+        let next_synth_rpm = synth_rpm(&self.state.gear, &tuning);
+        let next_synth_load = synth_load(&self.state.gear, gear_model_load(throttle), &tuning);
+        let synth_gain_target = synth_gain_target(state.speed, throttle, &tuning);
+        let next_synth_gain =
+            synth_gain_step(self.state.synth_gain, synth_gain_target, delta, &tuning);
+
+        self.state.engine_volume_db = next_engine_volume;
+        self.state.engine_pitch = next_engine_pitch;
+        self.state.skid_volume_db = next_skid_volume;
+        self.state.skid_pitch = next_skid_pitch;
+        self.state.synth_rpm = next_synth_rpm;
+        self.state.synth_load = next_synth_load;
+        self.state.synth_gain = next_synth_gain;
+
+        if !self.state.audible {
+            self.state.engine_volume_db = tuning.skid_volume_db_off;
+            self.state.skid_volume_db = tuning.skid_volume_db_off;
+            self.state.synth_gain = 0.0;
+        }
+        self.sync_synth_params();
+    }
+
+    fn on_impacts(&mut self, impacts: &[ImpactEvent], vehicle: BodyHandle) {
+        if impacts.is_empty() || !self.state.audible {
+            return;
+        }
+        let tuning = self.tuning;
+        for event in impacts {
+            if event.body != vehicle {
+                continue;
+            }
+            self.state.impact_requests.push(ImpactRequest {
+                relative_speed: event.relative_speed,
+                volume_db: impact_volume_db(event.relative_speed, &tuning),
+                point: event.point,
+            });
+            self.state.impact_request_count += 1;
+        }
+    }
+
+    fn spawn_pending_impacts(&mut self) {
+        let requests = std::mem::take(&mut self.state.impact_requests);
+        if !self.state.audible {
+            return;
+        }
+        for request in requests {
+            self.trigger_impact(request);
+        }
+    }
+
+    fn trigger_impact(&mut self, request: ImpactRequest) {
+        let source = match self.impact_mode {
+            ImpactSoundMode::Sample => self.samples.as_ref().map(|bank| bank.impact.clone()),
+            ImpactSoundMode::Synth => {
+                if self.impact_bank.is_none() {
+                    self.impact_bank = Some(ImpactSynthBank::new(&self.tuning));
+                }
+                let tuning = self.tuning;
+                self.impact_bank.as_mut().and_then(|bank| {
+                    bank.pick(request.relative_speed, &tuning)
+                        .map(|synth| Sample {
+                            samples: Arc::clone(&synth.samples),
+                            sample_rate: synth.sample_rate,
+                        })
+                })
+            }
+        };
+        let Some(source) = source else {
+            return;
+        };
+        if source.samples.is_empty() {
+            return;
+        }
+        let distance = self.listener_position.distance(request.point);
+        let spatial_gain = if self.state.audible {
+            distance_attenuation(distance, &self.tuning)
+        } else {
+            0.0
+        };
+        let index = self.next_impact_voice % self.impact_voices.len();
+        self.next_impact_voice = self.next_impact_voice.wrapping_add(1);
+        self.impact_voices[index] = ImpactVoice {
+            samples: source.samples,
+            sample_rate: source.sample_rate,
+            position: 0.0,
+            gain: db_to_linear(request.volume_db),
+            spatial_gain,
+            active: spatial_gain > 0.0,
+        };
+    }
+
+    fn active_impact_voices(&self) -> usize {
+        self.impact_voices
+            .iter()
+            .filter(|voice| voice.active)
+            .count()
+    }
+
+    fn next_sample(&mut self) -> f32 {
+        let audible = self.state.audible;
+        let spatial_gain = if audible {
+            distance_attenuation(self.state.listener_distance, &self.tuning)
+        } else {
+            0.0
+        };
+        let output_rate = self.sample_rate as f64;
+
+        let mut vehicle = 0.0_f32;
+        if let Some(bank) = &self.samples {
+            let engine_volume = db_to_linear(sample_engine_volume_db(
+                self.engine_mode,
+                &self.state,
+                &self.tuning,
+            ));
+            let engine_step = sample_engine_speed(self.engine_mode, &self.state) as f64
+                * bank.engine.sample_rate as f64
+                / output_rate;
+            let engine_sample =
+                looped_sample(&bank.engine.samples, &mut self.engine_position, engine_step);
+            vehicle += engine_sample * engine_volume;
+
+            let skid_volume = db_to_linear(self.state.skid_volume_db);
+            let skid_step =
+                self.state.skid_pitch as f64 * bank.skid.sample_rate as f64 / output_rate;
+            let skid_sample = looped_sample(&bank.skid.samples, &mut self.skid_position, skid_step);
+            vehicle += skid_sample * skid_volume;
+        }
+
+        // The synth voice streams continuously; its gain selects whether it is audible.
+        let synth_sample = self.synth.next_sample();
+        let synth_gain = synth_engine_gain(self.engine_mode, &self.state);
+        vehicle += synth_sample * synth_gain;
+
+        // Distance low-pass (JS `Audio.js` perspective filter) then spatial attenuation.
+        self.engine_lp += (vehicle - self.engine_lp) * self.distance_lp_coeff;
+        let mut mix = self.engine_lp * spatial_gain;
+
+        for voice in &mut self.impact_voices {
+            if !voice.active {
+                continue;
+            }
+            let len = voice.samples.len();
+            if len == 0 {
+                voice.active = false;
+                continue;
+            }
+            let index = voice.position.floor() as usize;
+            if index >= len {
+                voice.active = false;
+                continue;
+            }
+            let fraction = (voice.position - index as f64) as f32;
+            let current = voice.samples[index];
+            let next = if index + 1 < len {
+                voice.samples[index + 1]
+            } else {
+                0.0
+            };
+            let sample = current + (next - current) * fraction;
+            mix += sample * voice.gain * voice.spatial_gain;
+            voice.position += voice.sample_rate as f64 / output_rate;
+            if voice.position >= len as f64 {
+                voice.active = false;
+            }
+        }
+
+        soft_limit(mix)
+    }
+
+    fn render_into(&mut self, buf: &mut [f32], frames: usize) {
+        let count = frames.min(buf.len());
+        for sample in &mut buf[..count] {
+            *sample = self.next_sample();
+        }
+    }
+}
+
+/// One-pole low-pass coefficient for a cutoff frequency at `sample_rate`: `1 - exp(-2π f / sr)`.
+fn lowpass_coeff(cutoff_hz: f32, sample_rate: u32) -> f32 {
+    1.0 - (-2.0 * PI * cutoff_hz / sample_rate.max(1) as f32).exp()
+}
+
+/// Reads a looping sample at a fractional `position` with linear interpolation, then advances by
+/// `step` frames (pitch-scaled source/output rate).
+fn looped_sample(samples: &[f32], position: &mut f64, step: f64) -> f32 {
+    let len = samples.len();
+    if len == 0 {
+        return 0.0;
+    }
+    let len_f = len as f64;
+    let wrapped = position.rem_euclid(len_f);
+    let index = wrapped.floor() as usize;
+    let fraction = (wrapped - index as f64) as f32;
+    let current = samples[index];
+    let next = if index + 1 < len {
+        samples[index + 1]
+    } else {
+        samples[0]
+    };
+    let value = current + (next - current) * fraction;
+    *position = (*position + step).rem_euclid(len_f);
+    value
+}
+
+/// Soft limiter keeping the mix inside `(-1, 1)` so sums of loud voices never clip.
+fn soft_limit(sample: f32) -> f32 {
+    sample.tanh()
+}
+
+/// The audio mixer and runtime audio state (plan §3.6, §4 R7).
+///
+/// Cloneable handle sharing one mutex-protected engine: the windowed loop keeps the handle for
+/// per-frame state updates and impact requests while the `cpal` output callback renders from the
+/// same engine. Headless tests render into a `Vec<f32>` with [`AudioEngine::render_into`].
+#[derive(Clone)]
+pub struct AudioEngine {
+    inner: Arc<Mutex<AudioEngineInner>>,
+}
+
+impl AudioEngine {
+    /// Creates an engine with no sample bank (synth and state updates only; sample voices are
+    /// silent until [`AudioEngine::load_samples`] or [`AudioEngine::set_samples`] is called).
+    #[must_use]
+    pub fn new(tuning: &Tuning, sample_rate: u32) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(AudioEngineInner::new(tuning, sample_rate, None))),
+        }
+    }
+
+    /// Creates an engine backed by a decoded sample bank.
+    #[must_use]
+    pub fn with_samples(tuning: &Tuning, sample_rate: u32, samples: SampleBank) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(AudioEngineInner::new(
+                tuning,
+                sample_rate,
+                Some(samples),
+            ))),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, AudioEngineInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Snapshot of the runtime audio state.
+    #[must_use]
+    pub fn state(&self) -> AudioState {
+        self.lock().state.clone()
+    }
+
+    /// Replaces the runtime audio state (used to seed smoothing state and tests).
+    pub fn set_state(&self, state: AudioState) {
+        let mut inner = self.lock();
+        inner.state = state;
+        inner.sync_synth_params();
+        inner.update_lp_coeff();
+    }
+
+    /// Sets the output sample rate (the windowed loop configures the device rate before opening
+    /// the `cpal` stream); the synth voice is recreated at the new rate.
+    pub fn set_sample_rate(&self, sample_rate: u32) {
+        let mut inner = self.lock();
+        let sample_rate = sample_rate.max(1);
+        if inner.sample_rate == sample_rate {
+            return;
+        }
+        inner.sample_rate = sample_rate;
+        inner.synth = EngineSynthVoice::new(Arc::clone(&inner.synth_params), sample_rate);
+        inner.update_lp_coeff();
+    }
+
+    /// Output sample rate the mixer renders at.
+    #[must_use]
+    pub fn sample_rate(&self) -> u32 {
+        self.lock().sample_rate
+    }
+
+    /// Loads and decodes the four shipped OGG samples from `assets_root`.
+    pub fn load_samples(&self, assets_root: &Path) -> Result<(), String> {
+        let bank = SampleBank::load(assets_root)?;
+        self.set_samples(bank);
+        Ok(())
+    }
+
+    /// Installs a decoded sample bank for the sample engine/skid/impact voices.
+    pub fn set_samples(&self, samples: SampleBank) {
+        self.lock().samples = Some(samples);
+    }
+
+    /// Selects the active engine source (sample loop or procedural synth).
+    pub fn set_engine_mode(&self, mode: EngineSoundMode) {
+        self.lock().engine_mode = mode;
+    }
+
+    /// Current engine source mode.
+    #[must_use]
+    pub fn engine_mode(&self) -> EngineSoundMode {
+        self.lock().engine_mode
+    }
+
+    /// Selects the impact one-shot source (OGG sample or procedural synth buffers).
+    pub fn set_impact_mode(&self, mode: ImpactSoundMode) {
+        self.lock().impact_mode = mode;
+    }
+
+    /// Current impact source mode.
+    #[must_use]
+    pub fn impact_mode(&self) -> ImpactSoundMode {
+        self.lock().impact_mode
+    }
+
+    /// Updates the listener distance and off-screen gate from the listener (camera) transform and
+    /// the vehicle's world position.
+    pub fn update_listener(&self, listener: &Transform, vehicle_position: Vec3) {
+        self.lock().update_listener(listener, vehicle_position);
+    }
+
+    /// Advances the engine/skid/synth state from the shared [`VehicleState`], [`VehicleInput`] and
+    /// body lean. Reads only gameplay state, so both controller styles produce identical audio.
+    pub fn update_engine(&self, state: &VehicleState, input: &VehicleInput, lean: f32, delta: f32) {
+        self.lock().update_engine(state, input, lean, delta);
+    }
+
+    /// Collects one pending impact request per player-vehicle contact while audible (contacts of
+    /// other bodies are ignored; off-screen impacts are dropped without counting).
+    pub fn on_impacts(&self, impacts: &[ImpactEvent], vehicle: BodyHandle) {
+        self.lock().on_impacts(impacts, vehicle);
+    }
+
+    /// Per-frame audio update: listener distance from the camera/listener transform, engine/skid/
+    /// synth state from the vehicle state, then pending impact requests become one-shot voices.
+    pub fn mix_update(
+        &self,
+        listener: &Transform,
+        vehicle: &Transform,
+        state: &VehicleState,
+        input: &VehicleInput,
+        lean: f32,
+        delta: f32,
+    ) {
+        let mut inner = self.lock();
+        inner.update_listener(listener, vehicle.translation);
+        inner.update_engine(state, input, lean, delta);
+        inner.spawn_pending_impacts();
+    }
+
+    /// Number of active one-shot impact voices (for tests/diagnostics).
+    #[must_use]
+    pub fn active_impact_voices(&self) -> usize {
+        self.lock().active_impact_voices()
+    }
+
+    /// Renders `frames` mono samples into `buf` (clipped to `buf.len()`), no device required.
+    pub fn render_into(&self, buf: &mut [f32], frames: usize) {
+        self.lock().render_into(buf, frames);
+    }
+
+    /// Renders `frames` mono samples, returning them in a freshly allocated buffer (test helper
+    /// convenience).
+    #[must_use]
+    pub fn render_buffer(&self, frames: usize) -> Vec<f32> {
+        let mut buffer = vec![0.0_f32; frames];
+        self.render_into(&mut buffer, frames);
+        buffer
+    }
+
+    /// Locks the underlying mixer state (used by the `cpal` output callback).
+    pub(crate) fn lock_inner(&self) -> MutexGuard<'_, AudioEngineInner> {
+        self.lock()
     }
 }

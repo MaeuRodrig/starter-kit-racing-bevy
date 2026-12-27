@@ -1,9 +1,9 @@
 //! Every gameplay constant in one place: `Tuning` holds numbers only, never logic.
 
-use bevy::prelude::*;
+use crate::math::Vec3;
 
-/// Godot `vehicle.gd` parity values (`docs/bevy-port-plan.md` §4.1) unless noted.
-#[derive(Resource, Debug, Clone, Copy, PartialEq)]
+/// Godot `vehicle.gd` parity values (`docs/macroquad-port-plan.md`) unless noted.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tuning {
     /// World gravity magnitude (m/s²): Godot`project.godot` 9.81.
     pub gravity: f32,

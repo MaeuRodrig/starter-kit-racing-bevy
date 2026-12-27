@@ -1,12 +1,12 @@
-//! Pooled smoke sprites (JS `Particles.js` parity, plan §3.1): the engine-free particle curves,
-//! emission sampling and the pooled `Mesh3d` + `StandardMaterial` sprite system.
-
-use bevy::prelude::*;
+//! Pooled smoke quads (JS `Particles.js` parity, plan §3.4 R6): the engine-free particle curves,
+//! emission sampling, the ring-buffer pool state and the billboard quad mesh builder.
 
 use crate::config::Tuning;
 use crate::effects::FxRng;
+use crate::gfx::mesh::MeshData;
+use crate::math::{Quat, Transform, Vec3, Vec4};
+use crate::vehicle::VehicleState;
 use crate::vehicle::visuals::{drift_intensity, should_emit_smoke};
-use crate::vehicle::{BodyTilt, VehicleBody, VehicleState, Wheel};
 
 /// One emitted particle's sampled jitter, velocity and initial size (JS `emitAt`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,30 +59,44 @@ pub fn smoke_emit_sample(rng: &mut FxRng, tuning: &Tuning) -> SmokeEmitSample {
     }
 }
 
-/// Marker on every pooled smoke sprite entity.
-#[derive(Component, Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SmokeSprite;
-
 /// Per-slot particle state; the default value is a dead slot (`life == 0`, no velocity, no size).
-#[derive(Component, Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct SmokeParticle {
     pub life: f32,
     pub initial_size: f32,
     pub velocity: Vec3,
 }
 
+/// One pooled smoke slot: particle state, world transform and the unlit material color (RGB from
+/// `Tuning::smoke_color`, alpha from the opacity curve).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SmokeSlot {
+    pub particle: SmokeParticle,
+    pub transform: Transform,
+    pub material_color: Vec4,
+}
+
+impl Default for SmokeSlot {
+    fn default() -> Self {
+        Self {
+            particle: SmokeParticle::default(),
+            transform: Transform::from_scale(Vec3::ZERO),
+            material_color: Vec4::ZERO,
+        }
+    }
+}
+
 /// The pooled smoke sprites and their ring-buffer emission state.
-#[derive(Resource, Debug)]
+#[derive(Debug)]
 pub struct SmokePool {
-    pub slots: Vec<Entity>,
-    pub materials: Vec<Handle<StandardMaterial>>,
-    pub mesh: Handle<Mesh>,
+    pub slots: Vec<SmokeSlot>,
     pub next: usize,
     pub rng: FxRng,
 }
 
-fn smoke_color(tuning: &Tuning, alpha: f32) -> Color {
-    Color::srgba(
+/// Color helper: `Tuning::smoke_color` with the given alpha.
+pub fn smoke_color(tuning: &Tuning, alpha: f32) -> Vec4 {
+    Vec4::new(
         tuning.smoke_color.x,
         tuning.smoke_color.y,
         tuning.smoke_color.z,
@@ -90,139 +104,138 @@ fn smoke_color(tuning: &Tuning, alpha: f32) -> Color {
     )
 }
 
-/// Spawns `Tuning::smoke_pool_size` pooled smoke sprites sharing one flat quad mesh and the
-/// `smoke.png` texture (JS `Particles.js`). Every slot starts dead and invisible: zero scale and
-/// an alpha-0 blended material. Reads `Tuning` without consuming it and inserts [`SmokePool`].
-pub fn spawn_smoke_pool(world: &mut World, smoke_texture: Handle<Image>) {
-    let tuning = *world.resource::<Tuning>();
-    let mesh = world
-        .resource_mut::<Assets<Mesh>>()
-        .add(Mesh::from(Rectangle::new(1.0, 1.0)));
-    let base_material = StandardMaterial {
-        base_color: smoke_color(&tuning, 0.0),
-        base_color_texture: Some(smoke_texture),
-        alpha_mode: AlphaMode::Blend,
-        unlit: true,
-        ..default()
-    };
-
-    let mut slots = Vec::with_capacity(tuning.smoke_pool_size);
-    let mut materials = Vec::with_capacity(tuning.smoke_pool_size);
-    for _ in 0..tuning.smoke_pool_size {
-        let material = world
-            .resource_mut::<Assets<StandardMaterial>>()
-            .add(base_material.clone());
-        let slot = world
-            .spawn((
-                SmokeSprite,
-                SmokeParticle::default(),
-                Mesh3d(mesh.clone()),
-                MeshMaterial3d(material.clone()),
-                Transform::from_scale(Vec3::splat(0.0)),
-            ))
-            .id();
-        slots.push(slot);
-        materials.push(material);
-    }
-    world.insert_resource(SmokePool {
+/// Spawns `Tuning::smoke_pool_size` pooled smoke slots (`Particles.js`). Every slot starts dead
+/// and invisible: zero scale and an alpha-0 unlit color.
+pub fn spawn_smoke_pool(tuning: &Tuning) -> SmokePool {
+    let dead_color = smoke_color(tuning, 0.0);
+    let slots = (0..tuning.smoke_pool_size)
+        .map(|_| SmokeSlot {
+            particle: SmokeParticle::default(),
+            transform: Transform::from_scale(Vec3::ZERO),
+            material_color: dead_color,
+        })
+        .collect();
+    SmokePool {
         slots,
-        materials,
-        mesh,
         next: 0,
         rng: FxRng::new(tuning.smoke_seed),
-    });
+    }
 }
 
 /// Smoothed drift smoke: emits `smoke_particles_per_emit` sprites per rear wheel while
-/// `should_emit_smoke` holds (Godot threshold 0.25), then integrates every alive slot with the
-/// `Particles.js` lifetime, damping, opacity and size curves.
-///
-/// Emission runs before integration, matching `Particles.js:update`. Rear wheel world positions
-/// come from their `GlobalTransform` (one `PostUpdate` propagation behind). Query iteration is
-/// ordered by entity so the seeded jitter sequence is deterministic (L1).
-pub fn update_smoke(
-    (time, tuning): (Res<Time>, Res<Tuning>),
-    mut pool: ResMut<SmokePool>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    bodies: Query<&VehicleState, With<VehicleBody>>,
-    tilts: Query<&BodyTilt>,
-    wheels: Query<(Entity, &Wheel, &GlobalTransform)>,
-    mut sprites: Query<
-        (
-            &mut Transform,
-            &mut SmokeParticle,
-            &MeshMaterial3d<StandardMaterial>,
-        ),
-        With<SmokeSprite>,
-    >,
+/// `should_emit_smoke` holds (threshold 0.25), then integrates every alive slot with the
+/// `Particles.js` lifetime, damping, opacity and size curves. Emission runs before integration,
+/// matching `Particles.js:update`.
+pub fn update(
+    pool: &mut SmokePool,
+    state: &VehicleState,
+    lean: f32,
+    rear_wheels: &[Vec3],
+    delta: f32,
+    tuning: &Tuning,
 ) {
-    let Ok(state) = bodies.single() else {
-        return;
-    };
-    let lean = tilts.iter().next().map(|tilt| tilt.lean).unwrap_or(0.0);
-    let intensity = drift_intensity(state, lean, &tuning);
-    let dt = time.delta_secs();
+    let intensity = drift_intensity(state, lean, tuning);
     let pool_len = pool.slots.len();
     if pool_len == 0 {
         return;
     }
 
-    if should_emit_smoke(intensity, &tuning) {
-        let mut rear_wheels: Vec<(Entity, Vec3)> = wheels
-            .iter()
-            .filter(|(_, wheel, _)| !wheel.front)
-            .map(|(entity, _, world)| (entity, world.translation()))
-            .collect();
-        rear_wheels.sort_unstable_by_key(|(entity, _)| *entity);
-        for (_, wheel_world) in rear_wheels {
+    if should_emit_smoke(intensity, tuning) {
+        for &wheel_world in rear_wheels {
             for _ in 0..tuning.smoke_particles_per_emit {
                 let slot_index = pool.next;
                 pool.next = (pool.next + 1) % pool_len;
-                let entity = pool.slots[slot_index];
-                let sample = smoke_emit_sample(&mut pool.rng, &tuning);
+                let sample = smoke_emit_sample(&mut pool.rng, tuning);
                 let position = Vec3::new(
                     wheel_world.x + sample.position_jitter.x,
                     tuning.smoke_road_y_offset + sample.position_jitter.y,
                     wheel_world.z + sample.position_jitter.z,
                 );
-                if let Ok((mut transform, mut particle, material_handle)) = sprites.get_mut(entity)
-                {
-                    particle.life = tuning.smoke_max_life;
-                    particle.initial_size = sample.initial_size;
-                    particle.velocity = sample.velocity;
-                    transform.translation = position;
-                    transform.scale = Vec3::splat(smoke_size(sample.initial_size, 0.0, &tuning));
-                    if let Some(mut material) = materials.get_mut(&material_handle.0) {
-                        material.base_color = smoke_color(&tuning, smoke_opacity(0.0, &tuning));
-                    }
-                }
+                let slot = &mut pool.slots[slot_index];
+                slot.particle = SmokeParticle {
+                    life: tuning.smoke_max_life,
+                    initial_size: sample.initial_size,
+                    velocity: sample.velocity,
+                };
+                slot.transform.translation = position;
+                slot.transform.scale = Vec3::splat(smoke_size(sample.initial_size, 0.0, tuning));
+                slot.material_color = smoke_color(tuning, smoke_opacity(0.0, tuning));
             }
         }
     }
 
-    for &entity in &pool.slots {
-        let Ok((mut transform, mut particle, material_handle)) = sprites.get_mut(entity) else {
-            continue;
-        };
+    for slot in &mut pool.slots {
+        let SmokeSlot {
+            particle,
+            transform,
+            material_color,
+        } = slot;
         if particle.life <= 0.0 {
             continue;
         }
-        particle.life -= dt;
+        particle.life -= delta;
         if particle.life <= 0.0 {
             particle.life = 0.0;
             particle.velocity = Vec3::ZERO;
             transform.scale = Vec3::ZERO;
-            if let Some(mut material) = materials.get_mut(&material_handle.0) {
-                material.base_color = smoke_color(&tuning, 0.0);
-            }
+            *material_color = smoke_color(tuning, 0.0);
             continue;
         }
-        let t = smoke_t(particle.life, &tuning);
-        particle.velocity *= smoke_damping(dt, &tuning);
-        transform.translation += particle.velocity * dt;
-        transform.scale = Vec3::splat(smoke_size(particle.initial_size, t, &tuning));
-        if let Some(mut material) = materials.get_mut(&material_handle.0) {
-            material.base_color = smoke_color(&tuning, smoke_opacity(t, &tuning));
+        let t = smoke_t(particle.life, tuning);
+        particle.velocity *= smoke_damping(delta, tuning);
+        transform.translation += particle.velocity * delta;
+        transform.scale = Vec3::splat(smoke_size(particle.initial_size, t, tuning));
+        *material_color = smoke_color(tuning, smoke_opacity(t, tuning));
+    }
+}
+
+/// Builds one camera-facing batch quad mesh for every alive smoke slot (bounded by the pool
+/// size, no per-slot draw call). The quads face the camera rotation and carry the slot's
+/// unlit material color/alpha in the vertex color attribute.
+pub fn smoke_quad_mesh(pool: &SmokePool, camera_rotation: Quat) -> Option<MeshData> {
+    let mut mesh = MeshData {
+        name: Some("smoke".to_owned()),
+        positions: Vec::new(),
+        uvs: Vec::new(),
+        normals: Vec::new(),
+        colors: Vec::new(),
+        indices: Vec::new(),
+    };
+    for slot in &pool.slots {
+        if slot.particle.life <= 0.0 {
+            continue;
         }
+        let center = slot.transform.translation;
+        let half = slot.transform.scale.x * 0.5;
+        let right = camera_rotation * Vec3::X * half;
+        let up = camera_rotation * Vec3::Y * half;
+        let corners = [
+            center - right - up,
+            center + right - up,
+            center + right + up,
+            center - right + up,
+        ];
+        let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+        let normal = (camera_rotation * Vec3::NEG_Z).to_array();
+        let color = [
+            slot.material_color.x,
+            slot.material_color.y,
+            slot.material_color.z,
+            slot.material_color.w,
+        ];
+        let base = mesh.positions.len() as u32;
+        for (corner, uv) in corners.into_iter().zip(uvs) {
+            mesh.positions.push(corner.to_array());
+            mesh.uvs.push(uv);
+            mesh.normals.push(normal);
+            mesh.colors.push(color);
+        }
+        mesh.indices
+            .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    if mesh.positions.is_empty() {
+        None
+    } else {
+        Some(mesh)
     }
 }

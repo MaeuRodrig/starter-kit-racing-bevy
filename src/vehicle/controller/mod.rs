@@ -1,21 +1,21 @@
 //! Controller seam: driving styles share the `physics::*` services and `VehicleState`.
 //!
-//! Both styles are our own code on top of the linked backend, so the choice is a runtime
-//! resource (plan §3.0, §3.2). The style also picks the body shape: the arcade sphere or the
-//! measured suspension chassis cuboid (`BodyShape` in `BodyConfig`, plan §7).
-
-use bevy::prelude::*;
+//! Both styles are our own code on top of the linked backend, so the choice is a runtime value
+//! (plan §3.2). The style also picks the body shape: the arcade sphere or the measured suspension
+//! chassis cuboid (`BodyShape` in `BodyConfig`, plan §7).
 
 use crate::config::Tuning;
-use crate::physics::{self, BodyConfig, BodyShape, VEHICLE_LAYER, VehicleVisualTransform};
-use crate::vehicle::{GroundRay, Vehicle, VehicleBody, VehicleState};
+use crate::game::Game;
+use crate::math::{Quat, Vec3};
+use crate::physics::{BodyConfig, BodyHandle, BodyShape, PhysicsWorld, VEHICLE_LAYER};
+use crate::vehicle::{GroundRay, VehicleState};
 
 pub mod arcade;
 pub mod suspension;
 
 /// Which driving style is active. Both styles are our own code on top of the linked backend,
-/// so the choice is a runtime resource (plan §3.0, §3.2).
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// so the choice is a runtime value (plan §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ControllerStyle {
     /// Godot/JS sphere-drive parity (default).
     #[default]
@@ -24,12 +24,14 @@ pub enum ControllerStyle {
     Suspension,
 }
 
-/// Marker on the vehicle body entity recording which controller style owns it.
-///
-/// The style switch compares this marker with the `ControllerStyle` resource: only a real
-/// change rebuilds the body, and an untouched style leaves the entity alone.
-#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ActiveController(pub ControllerStyle);
+/// Runs the driving controller selected by `game.controller_style` for one fixed tick
+/// (plan §3.3: the ordered fixed tick calls this after input sampling and before physics step).
+pub fn drive(game: &mut Game) {
+    match game.controller_style {
+        ControllerStyle::Arcade => arcade::drive(game),
+        ControllerStyle::Suspension => suspension::drive(game),
+    }
+}
 
 /// Surface-normal alignment of the model's up vector.
 ///
@@ -89,91 +91,57 @@ pub fn body_config(style: ControllerStyle, tuning: &Tuning) -> BodyConfig {
     }
 }
 
-/// Spawns the vehicle body for `style` at `position` with the shared contract components.
+/// Ground probe description from `tuning`: Godot probes `(0, 0.5, 0)` downward for 1.2 m.
+pub fn ground_ray_for(tuning: &Tuning) -> GroundRay {
+    GroundRay {
+        origin: tuning.ground_ray_origin,
+        dir: Vec3::NEG_Y,
+        max: tuning.ground_ray_length,
+    }
+}
+
+/// Creates the vehicle body for `style` at `position` through the physics contract.
 ///
-/// Shared by the app scene and the style switch, so both styles always carry the same
-/// `VehicleBody` / `VehicleState` / `GroundRay` / `VehicleVisualTransform` vocabulary (plan §3.3).
-pub fn spawn_vehicle_body(world: &mut World, style: ControllerStyle, position: Vec3) -> Entity {
-    let tuning = *world.resource::<Tuning>();
-    let body = physics::spawn_body(world, body_config(style, &tuning));
-    physics::set_body_position(world, body, position);
-    world.entity_mut(body).insert((
-        Vehicle,
-        VehicleBody,
-        GroundRay {
-            origin: tuning.ground_ray_origin,
-            dir: Dir3::NEG_Y,
-            max: tuning.ground_ray_length,
-        },
-        VehicleState::default(),
-        VehicleVisualTransform::default(),
-        ActiveController(style),
-    ));
+/// Shared by [`Game::new`] and [`spawn_vehicle_body`]; the body is spawned with the per-style
+/// [`body_config`] and moved to `position`.
+pub(crate) fn spawn_body(
+    physics: &mut PhysicsWorld,
+    tuning: &Tuning,
+    style: ControllerStyle,
+    position: Vec3,
+) -> BodyHandle {
+    let body = physics.spawn_body(body_config(style, tuning));
+    physics.set_body_position(body, position);
     body
 }
 
-/// What a runtime style switch carries across the two fixed steps it takes to rebuild the body.
-///
-/// A backend may remove a despawned body's collider only at the end of the frame (the rapier backend
-/// removes it in `Update`, after the fixed step), so spawning the replacement next to the retiring
-/// body would make the two colliders overlap and shove the new chassis for one step. The switch
-/// therefore despawns on one fixed step and spawns the replacement on the next, after the old
-/// collider is gone. The placeholder mesh handles travel with it.
-#[derive(Resource)]
-struct PendingVehicleBody {
-    position: Vec3,
-    rotation: Quat,
-    mesh: Option<Mesh3d>,
-    material: Option<MeshMaterial3d<StandardMaterial>>,
+/// Spawns the vehicle body for `style` at `position` and attaches the shared R2 contract state to
+/// `game` (body handle, controller style, ground ray and default `VehicleState`).
+pub fn spawn_vehicle_body(game: &mut Game, style: ControllerStyle, position: Vec3) -> BodyHandle {
+    let body = spawn_body(&mut game.physics, &game.tuning, style, position);
+    game.body = body;
+    game.controller_style = style;
+    game.vehicle_state = VehicleState::default();
+    game.ground_ray = ground_ray_for(&game.tuning);
+    body
 }
 
-/// Fixed-step system: rebuilds the vehicle body when the `ControllerStyle` resource changes.
+/// Runtime controller-style switch: rebuilds the vehicle body in place without a restart.
 ///
-/// The two styles need different body shapes (sphere vs chassis cuboid), so a runtime switch
-/// despawns the body and spawns the new one at the same place and orientation, carrying the
-/// placeholder mesh handles along. It runs in two phases across consecutive fixed steps (despawn,
-/// then spawn), see [`PendingVehicleBody`]. Headless tests have no mesh components and skip them.
-/// Runs before the controllers in `PhysicsStepSet::PreStep` so the new body is driven the same
-/// step it appears. Does nothing while the style matches the body's `ActiveController` marker.
-pub fn apply_style_switch(world: &mut World) {
-    let style = *world.resource::<ControllerStyle>();
-
-    // Second phase: the old body is gone from the engine's world; build the replacement.
-    if let Some(pending) = world.remove_resource::<PendingVehicleBody>() {
-        let rebuilt = spawn_vehicle_body(world, style, pending.position);
-        physics::set_body_rotation(world, rebuilt, pending.rotation);
-        if let Some(mesh) = pending.mesh {
-            world.entity_mut(rebuilt).insert(mesh);
-        }
-        if let Some(material) = pending.material {
-            world.entity_mut(rebuilt).insert(material);
-        }
+/// A style change needs a different body shape (sphere vs chassis cuboid). This reads the
+/// current body pose, retires the old body through the physics contract (so its collider leaves
+/// the world), spawns the replacement body for `style` at the same position and orientation, and
+/// attaches the fresh contract state to `game`. Does nothing while the style matches.
+pub fn switch_controller_style(game: &mut Game, style: ControllerStyle) {
+    if style == game.controller_style {
         return;
     }
-
-    let Some(body) = world
-        .query_filtered::<Entity, With<VehicleBody>>()
-        .iter(world)
-        .next()
-    else {
-        return;
-    };
-    if world.get::<ActiveController>(body) == Some(&ActiveController(style)) {
-        return;
-    }
-
-    // First phase: retire the current body and remember what the replacement needs.
-    let (position, rotation) = world
-        .get::<Transform>(body)
-        .map(|t| (t.translation, t.rotation))
-        .unwrap_or((Vec3::ZERO, Quat::IDENTITY));
-    let mesh = world.get::<Mesh3d>(body).cloned();
-    let material = world.get::<MeshMaterial3d<StandardMaterial>>(body).cloned();
-    let _ = world.despawn(body);
-    world.insert_resource(PendingVehicleBody {
-        position,
-        rotation,
-        mesh,
-        material,
-    });
+    let current = game.physics.body_transform(game.body);
+    game.physics.remove_body(game.body);
+    let body = spawn_body(&mut game.physics, &game.tuning, style, current.translation);
+    game.physics.set_body_rotation(body, current.rotation);
+    game.body = body;
+    game.controller_style = style;
+    game.vehicle_state = VehicleState::default();
+    game.ground_ray = ground_ray_for(&game.tuning);
 }

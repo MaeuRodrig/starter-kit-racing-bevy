@@ -1,14 +1,13 @@
 //! Arcade controller: Godot `scripts/vehicle.gd` sphere-drive parity.
 //!
-//! Drives the body only through `physics::*` services and reports through `VehicleState`.
+//! Drives the body only through the `physics::*` contract and reports through `VehicleState`.
 //! The pure functions below hold every formula so they are testable without an engine
 //! (`tests/math.rs`).
 
-use bevy::prelude::*;
-
 use crate::config::Tuning;
-use crate::physics;
-use crate::vehicle::{GroundRay, VehicleBody, VehicleInput, VehicleState, model_basis};
+use crate::game::Game;
+use crate::math::{Quat, Vec3};
+use crate::vehicle::{VehicleState, model_basis};
 
 pub use super::align_up_step;
 
@@ -121,40 +120,25 @@ pub fn landing_body_offset(
     }
 }
 
-/// Exclusive fixed-step system: one arcade step for the vehicle body.
-pub fn drive(world: &mut World) {
-    let tuning = *world.resource::<Tuning>();
-    let delta = world.resource::<Time<Fixed>>().delta_secs();
-    let input = *world.resource::<VehicleInput>();
-
-    let Some(body) = world
-        .query_filtered::<Entity, With<VehicleBody>>()
-        .iter(world)
-        .next()
-    else {
-        return;
-    };
-    let Some(state) = world.get::<VehicleState>(body).copied() else {
-        return;
-    };
-    let Some(ground_ray) = world.get::<GroundRay>(body).copied() else {
-        return;
-    };
-    let position = world
-        .get::<Transform>(body)
-        .map(|transform| transform.translation)
-        .unwrap_or(Vec3::ZERO);
+/// Plain fixed-step update: one arcade step for the vehicle body in `game`.
+pub fn drive(game: &mut Game) {
+    let tuning = game.tuning;
+    let delta = game.fixed_dt();
+    let input = game.input;
+    let body = game.body;
+    let state = game.vehicle_state;
+    let ground_ray = game.ground_ray;
+    let position = game.physics.body_transform(body).translation;
 
     // Godot `handle_input`: input is only read while the ground ray is colliding.
-    let hit = physics::probe_ray(
-        world,
+    let hit = game.physics.probe_ray(
         position + ground_ray.origin,
         ground_ray.dir,
         ground_ray.max,
         body,
     );
     let grounded = hit.is_some();
-    // The landing edge is the Godot `!colliding` → `is_colliding()` transition: that frame
+    // The landing edge is the Godot `!colliding` -> `is_colliding()` transition: that frame
     // clears the throttle (`input.z = 0`) and resets the body child offset.
     let just_landed = grounded && !state.grounded;
     let (throttle, steer_input) = if grounded {
@@ -176,7 +160,7 @@ pub fn drive(world: &mut World) {
 
     let speed = speed_step(state.speed, throttle, delta, &tuning);
 
-    let velocity = physics::read_velocity(world, body);
+    let velocity = game.physics.read_velocity(body);
     let acceleration = acceleration_step(
         state.acceleration,
         speed,
@@ -187,17 +171,16 @@ pub fn drive(world: &mut World) {
 
     // `sphere.angular_velocity += vehicle_model.basis.x * (linear_speed * 100) * delta`
     let increment = drive_torque_axis(heading, up) * (speed * tuning.drive_torque) * delta;
-    physics::write_angular_velocity(world, body, velocity.angular + increment);
+    game.physics
+        .write_angular_velocity(body, velocity.angular + increment);
 
-    if let Some(mut vehicle_state) = world.get_mut::<VehicleState>(body) {
-        *vehicle_state = VehicleState {
-            speed,
-            acceleration,
-            steer,
-            grounded,
-            heading,
-            up,
-            body_offset,
-        };
-    }
+    game.vehicle_state = VehicleState {
+        speed,
+        acceleration,
+        steer,
+        grounded,
+        heading,
+        up,
+        body_offset,
+    };
 }

@@ -1,42 +1,31 @@
-//! Cross-feature parity suite (plan §5 M3 acceptance, §6).
+//! Parity golden snapshots (plan §4 R4, §5): the Bevy-era cross-engine goldens are kept as
+//! regression locks for the single shipped rapier3d backend on the plain `PhysicsWorld` /
+//! `Game` contract (no ECS, no engine schedule).
 //!
-//! One scripted scenario per observable family, measured only through the contract services. The
-//! test runs unchanged under both Cargo features (`avian` default and `rapier`), so every golden
-//! value below is produced by both engines within the recorded tolerance.
-//!
-//! Tolerance split (measured on both builds; the plan's 1e-4 tolerance applies to velocity-class
-//! observables, which are engine-scheme independent):
-//! - `GroundHit` and velocity observables (`read_velocity` after undamped gravity, a one-step
-//!   force response, `ImpactEvent::relative_speed` of an undamped drop) agree within 1e-4: the
-//!   gravity/force integration and ray cast are structurally the same in both engines.
-//! - Positions after N integration steps and contact points are position-scheme dependent: they
-//!   differ by ~1e-2 across the two engines, so `solver_dependent_scenarios_agree_within_tolerance`
-//!   asserts them with a documented tolerance (measured delta in parentheses).
-//! - Damped/friction-driven dynamics (damping law, friction combine rule, contact solver) differ
-//!   by 0.1–3 % (measured deltas in the comments); both engines still pass the shared behavioural
-//!   contract suite in `tests/physics.rs`.
+//! Tolerance split (plan §5):
+//! - `GroundHit` and velocity-class observables (`read_velocity` after undamped gravity, a
+//!   one-step force response, `ImpactEvent::relative_speed` of an undamped drop) use the plan's
+//!   1e-4 regression tolerance.
+//! - Positions after N integration steps and contact points use the recorded solver tolerance.
+//! - Damped/friction-driven dynamics keep the recorded 0.02-0.5 tolerances for the contact
+//!   solver and friction combine rule.
 
-use std::time::Duration;
-
-use bevy::asset::AssetPlugin;
-use bevy::mesh::MeshPlugin;
-use bevy::prelude::*;
-use bevy::scene::ScenePlugin;
-use bevy::time::TimeUpdateStrategy;
-use bevy::transform::TransformPlugin;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use starter_kit_racing::config::Tuning;
-use starter_kit_racing::physics::{
-    self, BodyConfig, BodyShape, ImpactQueue, PhysicsBackendPlugin, PhysicsStepSet, VEHICLE_LAYER,
-};
-use starter_kit_racing::vehicle::{
-    ControllerStyle, GroundRay, VehicleBody, VehicleInput, VehicleState, arcade,
-};
+use starter_kit_racing::game::lap_timer::LapTimer;
+use starter_kit_racing::game::{self, Game};
+use starter_kit_racing::math::{Quat, Vec3};
+use starter_kit_racing::physics::{BodyConfig, BodyHandle, BodyShape, PhysicsWorld, VEHICLE_LAYER};
+use starter_kit_racing::track::cells::TRACK_CELLS;
+use starter_kit_racing::vehicle::{ControllerStyle, VehicleInput, VehicleState};
 
-const FIXED_DT_SECS: f64 = 1.0 / 60.0;
+const DT: f32 = 1.0 / 60.0;
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 const GROUND_HALF_EXTENTS: Vec3 = Vec3::new(30.0, 0.5, 30.0);
-
-/// The plan's cross-engine tolerance for velocity-class observables (plan §5 M3, §6).
+/// The plan's regression tolerance for velocity-class observables (plan §5).
 const PARITY_TOL: f32 = 1e-4;
 
 fn assert_close(actual: f32, expected: f32, tolerance: f32, what: &str) {
@@ -46,129 +35,101 @@ fn assert_close(actual: f32, expected: f32, tolerance: f32, what: &str) {
     );
 }
 
-fn headless_app() -> App {
-    let tuning = Tuning::default();
-    let mut app = App::new();
-    app.add_plugins((
-        MinimalPlugins,
-        TransformPlugin,
-        PhysicsBackendPlugin,
-        AssetPlugin::default(),
-        MeshPlugin,
-        ScenePlugin,
-    ));
-    app.insert_resource(tuning);
-    app.insert_resource(Time::<Fixed>::from_hz(tuning.fixed_hz));
-    app.insert_resource(ControllerStyle::Arcade);
-    app.init_resource::<VehicleInput>();
-    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
-        FIXED_DT_SECS,
-    )));
-    app.add_systems(
-        FixedUpdate,
-        arcade::drive
-            .in_set(PhysicsStepSet::PreStep)
-            .run_if(resource_equals(ControllerStyle::Arcade)),
-    );
-    app.finish();
-    app
+/// Unique temporary directory removed when the test ends.
+struct TempDir {
+    path: PathBuf,
 }
 
-fn spawn_ground(app: &mut App) -> Entity {
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "starter_kit_racing_parity_{pid}_{id}_{label}",
+            pid = std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("the unique temp directory is created");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn physics_world() -> PhysicsWorld {
+    let mut world = PhysicsWorld::new();
+    world.set_gravity(Vec3::new(0.0, -9.81, 0.0));
+    world
+}
+
+fn spawn_ground(world: &mut PhysicsWorld) -> BodyHandle {
     let tuning = Tuning::default();
-    let world = app.world_mut();
-    let ground = physics::spawn_static_cuboid(
-        world,
+    let ground = world.spawn_static_cuboid(
         GROUND_HALF_EXTENTS,
         tuning.ground_friction,
         tuning.ground_restitution,
     );
-    physics::set_body_position(world, ground, Vec3::new(0.0, -GROUND_HALF_EXTENTS.y, 0.0));
+    world.set_body_position(ground, Vec3::new(0.0, -GROUND_HALF_EXTENTS.y, 0.0));
     ground
 }
 
 /// A sphere body with the tuning's arcade values; `damped` selects the tuning's damping or none.
-fn spawn_sphere(app: &mut App, at: Vec3, gravity_scale: f32, damped: bool) -> Entity {
+fn spawn_sphere(
+    world: &mut PhysicsWorld,
+    at: Vec3,
+    gravity_scale: f32,
+    damped: bool,
+) -> BodyHandle {
     let tuning = Tuning::default();
     let (linear_damping, angular_damping) = if damped {
         (tuning.body_linear_damping, tuning.body_angular_damping)
     } else {
         (0.0, 0.0)
     };
-    let world = app.world_mut();
-    let body = physics::spawn_body(
-        world,
-        BodyConfig {
-            shape: BodyShape::Sphere {
-                radius: tuning.sphere_radius,
-            },
-            mass: tuning.body_mass,
-            friction: tuning.body_friction,
-            restitution: tuning.body_restitution,
-            gravity_scale,
-            linear_damping,
-            angular_damping,
-            ccd: tuning.body_ccd,
-            layer: VEHICLE_LAYER,
+    let body = world.spawn_body(BodyConfig {
+        shape: BodyShape::Sphere {
+            radius: tuning.sphere_radius,
         },
-    );
-    physics::set_body_position(world, body, at);
+        mass: tuning.body_mass,
+        friction: tuning.body_friction,
+        restitution: tuning.body_restitution,
+        gravity_scale,
+        linear_damping,
+        angular_damping,
+        ccd: tuning.body_ccd,
+        layer: VEHICLE_LAYER,
+    });
+    world.set_body_position(body, at);
     body
 }
 
-fn spawn_vehicle(app: &mut App, at: Vec3) -> Entity {
-    let tuning = Tuning::default();
-    let body = spawn_sphere(app, at, tuning.body_gravity_scale, true);
-    app.world_mut().entity_mut(body).insert((
-        VehicleBody,
-        GroundRay {
-            origin: tuning.ground_ray_origin,
-            dir: Dir3::NEG_Y,
-            max: tuning.ground_ray_length,
-        },
-        VehicleState::default(),
-    ));
-    body
-}
-
-fn set_input(app: &mut App, throttle: f32, steer: f32) {
-    let mut input = app.world_mut().resource_mut::<VehicleInput>();
-    input.throttle = throttle;
-    input.steer = steer;
-}
-
-fn run(app: &mut App, updates: usize) {
-    for _ in 0..updates {
-        app.update();
+fn step(world: &mut PhysicsWorld, steps: usize) {
+    for _ in 0..steps {
+        world.step(DT);
     }
 }
 
-fn translation(app: &App, entity: Entity) -> Vec3 {
-    app.world()
-        .get::<Transform>(entity)
-        .expect("entity has a Transform")
-        .translation
-}
-
-/// Engine-scheme-independent observables: `GroundHit` and velocity-class results agree within the
-/// plan's 1e-4 tolerance across both backends.
+/// Engine-scheme-independent observables: `GroundHit` and velocity-class results keep the plan's
+/// 1e-4 regression tolerance.
 #[test]
 fn contract_observables_match_the_golden_snapshot_within_1e4() {
     let tuning = Tuning::default();
 
     // Ray hit on the flat static plane (after one fixed step initializes the backend colliders).
-    let mut app = headless_app();
-    spawn_ground(&mut app);
-    let excluded = app.world_mut().spawn_empty().id();
-    run(&mut app, 2);
-    let hit = physics::probe_ray(
-        app.world_mut(),
-        Vec3::new(0.25, 5.0, -0.25),
-        Dir3::NEG_Y,
-        20.0,
-        excluded,
-    )
-    .expect("ray hits the plane");
+    let mut world = physics_world();
+    spawn_ground(&mut world);
+    let excluded = spawn_sphere(&mut world, Vec3::new(0.0, 100.0, 0.0), 0.0, false);
+    world.step(DT);
+    let hit = world
+        .probe_ray(Vec3::new(0.25, 5.0, -0.25), Vec3::NEG_Y, 20.0, excluded)
+        .expect("ray hits the plane");
     assert_close(hit.distance, 5.0, PARITY_TOL, "GroundHit::distance");
     assert_close(hit.point.x, 0.25, PARITY_TOL, "GroundHit::point.x");
     assert_close(hit.point.y, 0.0, PARITY_TOL, "GroundHit::point.y");
@@ -178,13 +139,12 @@ fn contract_observables_match_the_golden_snapshot_within_1e4() {
     assert_close(hit.normal.z, 0.0, PARITY_TOL, "GroundHit::normal.z");
 
     // One fixed step of apply_force on a gravity-free body: v = F/m * dt = -20000/1000/60.
-    let mut app = headless_app();
-    let body = spawn_sphere(&mut app, Vec3::new(0.0, 10.0, 0.0), 0.0, false);
-    run(&mut app, 1);
-    physics::write_linear_velocity(app.world_mut(), body, Vec3::ZERO);
-    physics::apply_force(app.world_mut(), body, Vec3::new(0.0, 0.0, -20_000.0));
-    run(&mut app, 1);
-    let forced = physics::read_velocity(app.world(), body);
+    let mut world = physics_world();
+    let body = spawn_sphere(&mut world, Vec3::new(0.0, 10.0, 0.0), 0.0, false);
+    world.write_linear_velocity(body, Vec3::ZERO);
+    world.apply_force(body, Vec3::new(0.0, 0.0, -20_000.0));
+    world.step(DT);
+    let forced = world.read_velocity(body);
     assert_close(forced.linear.x, 0.0, PARITY_TOL, "forced velocity.x");
     assert_close(forced.linear.y, 0.0, PARITY_TOL, "forced velocity.y");
     assert_close(
@@ -194,23 +154,23 @@ fn contract_observables_match_the_golden_snapshot_within_1e4() {
         "forced velocity.z (v = F/m*dt)",
     );
     assert_close(
-        translation(&app, body).y,
+        world.body_transform(body).translation.y,
         10.0,
         PARITY_TOL,
         "a gravity-free forced body does not move along y",
     );
 
-    // Undamped free fall (gravity_scale 1.5) for 30 fixed steps: the velocity after N steps is
-    // N * g * scale * dt in both engines (measured delta 1.4e-5).
-    let mut app = headless_app();
+    // Undamped free fall (gravity_scale 1.5) for 30 fixed steps: velocity after N steps is
+    // N * g * scale * dt (measured delta 1.4e-5).
+    let mut world = physics_world();
     let falling = spawn_sphere(
-        &mut app,
+        &mut world,
         Vec3::new(0.0, 10.0, 0.0),
         tuning.body_gravity_scale,
         false,
     );
-    run(&mut app, 31);
-    let fall_velocity = physics::read_velocity(app.world(), falling);
+    step(&mut world, 30);
+    let fall_velocity = world.read_velocity(falling);
     assert_close(
         fall_velocity.linear.y,
         -7.357_508,
@@ -231,20 +191,17 @@ fn contract_observables_match_the_golden_snapshot_within_1e4() {
     );
 
     // Undamped drop onto the plane: the approach speed of the first contact is the pre-step fall
-    // velocity, identical within 1e-4 across engines (measured delta 1.1e-5).
-    let mut app = headless_app();
-    spawn_ground(&mut app);
+    // velocity (measured delta 1.1e-5).
+    let mut world = physics_world();
+    spawn_ground(&mut world);
     let dropping = spawn_sphere(
-        &mut app,
+        &mut world,
         Vec3::new(0.0, 3.0, 0.0),
         tuning.body_gravity_scale,
         false,
     );
-    run(&mut app, 240);
-    let impacts = {
-        let mut queue = app.world_mut().resource_mut::<ImpactQueue>();
-        physics::take_impacts(&mut queue)
-    };
+    step(&mut world, 240);
+    let impacts = world.take_impacts();
     let impact = impacts
         .iter()
         .find(|event| event.body == dropping)
@@ -257,25 +214,23 @@ fn contract_observables_match_the_golden_snapshot_within_1e4() {
     );
 }
 
-/// Solver-dependent scenarios: the two engines use different position integration and damping
-/// laws, so positions and damped/friction-driven dynamics are asserted with the measured
-/// cross-engine delta recorded in each tolerance.
+/// Solver-dependent scenarios: positions, contact points and damped/friction-driven dynamics keep
+/// the recorded tolerances from the Bevy-era golden snapshots.
 #[test]
 fn solver_dependent_scenarios_agree_within_tolerance() {
     let tuning = Tuning::default();
 
-    // Damped free fall (tuning damping 0.1 linear / 4.0 angular):
-    // measured delta y 5.2e-3, v 6.8e-3 between engines.
-    let mut app = headless_app();
+    // Damped free fall (tuning damping 0.1 linear / 4.0 angular).
+    let mut world = physics_world();
     let falling = spawn_sphere(
-        &mut app,
+        &mut world,
         Vec3::new(0.0, 10.0, 0.0),
         tuning.body_gravity_scale,
         true,
     );
-    run(&mut app, 31);
-    let fall_position = translation(&app, falling);
-    let fall_velocity = physics::read_velocity(app.world(), falling);
+    step(&mut world, 30);
+    let fall_position = world.body_transform(falling).translation;
+    let fall_velocity = world.read_velocity(falling);
     assert_close(fall_position.y, 8.175_516, 0.02, "damped free-fall y");
     assert_close(
         fall_velocity.linear.y,
@@ -284,15 +239,17 @@ fn solver_dependent_scenarios_agree_within_tolerance() {
         "damped free-fall velocity.y",
     );
 
-    // Damped drop impact: measured delta relative_speed 8.1e-3, point.y 3.1e-3.
-    let mut app = headless_app();
-    spawn_ground(&mut app);
-    let dropping = spawn_vehicle(&mut app, Vec3::new(0.0, 3.0, 0.0));
-    run(&mut app, 240);
-    let impacts = {
-        let mut queue = app.world_mut().resource_mut::<ImpactQueue>();
-        physics::take_impacts(&mut queue)
-    };
+    // Damped drop impact.
+    let mut world = physics_world();
+    spawn_ground(&mut world);
+    let dropping = spawn_sphere(
+        &mut world,
+        Vec3::new(0.0, 3.0, 0.0),
+        tuning.body_gravity_scale,
+        true,
+    );
+    step(&mut world, 240);
+    let impacts = world.take_impacts();
     assert_eq!(impacts.len(), 1, "one contact event for one drop");
     let impact = impacts
         .iter()
@@ -309,19 +266,37 @@ fn solver_dependent_scenarios_agree_within_tolerance() {
     assert_close(impact.point.z, 0.0, 0.05, "damped impact point.z");
 
     // Arcade straight-line drive for 120 fixed frames on the plane. The plan-speed readout is
-    // controller math (measured delta 4.2e-7); physical position/velocity depend on the friction
-    // combine rule and contact solver (measured deltas: z 0.233, velocity.z 0.346, angular.x 0.304).
-    let mut app = headless_app();
-    spawn_ground(&mut app);
-    let driven = spawn_vehicle(&mut app, Vec3::new(0.0, 0.5, 0.0));
-    set_input(&mut app, 1.0, 0.0);
-    run(&mut app, 121);
-    let position = translation(&app, driven);
-    let velocity = physics::read_velocity(app.world(), driven);
-    let state = *app
-        .world()
-        .get::<VehicleState>(driven)
-        .expect("vehicle has a VehicleState");
+    // controller math; physical position/velocity depend on the friction combine rule and contact
+    // solver.
+    let dir = TempDir::new("driven");
+    let timer = LapTimer::new(&TRACK_CELLS, "", dir.path());
+    let mut game = Game::with_style(tuning, ControllerStyle::Arcade, timer);
+    let ground = game.physics.spawn_static_cuboid(
+        GROUND_HALF_EXTENTS,
+        tuning.ground_friction,
+        tuning.ground_restitution,
+    );
+    game.physics
+        .set_body_position(ground, Vec3::new(0.0, -GROUND_HALF_EXTENTS.y, 0.0));
+    // Scene queries observe freshly spawned geometry after one fixed step.
+    game.physics.step(DT);
+    game.physics
+        .set_body_position(game.body, Vec3::new(0.0, 0.5, 0.0));
+    game.physics.set_body_rotation(game.body, Quat::IDENTITY);
+    game.physics.write_linear_velocity(game.body, Vec3::ZERO);
+    game.physics.write_angular_velocity(game.body, Vec3::ZERO);
+    game.vehicle_state = VehicleState::default();
+    game.input = VehicleInput {
+        throttle: 1.0,
+        steer: 0.0,
+    };
+
+    for _ in 0..120 {
+        game::fixed_tick(&mut game);
+    }
+    let position = game.physics.body_transform(game.body).translation;
+    let velocity = game.physics.read_velocity(game.body);
+    let state = game.vehicle_state;
     assert_close(position.x, 0.0, 0.02, "driven position.x");
     assert_close(position.y, 0.492, 0.02, "driven position.y");
     assert_close(position.z, 13.179, 0.5, "driven position.z");
@@ -338,6 +313,6 @@ fn solver_dependent_scenarios_agree_within_tolerance() {
     );
     assert!(
         state.grounded,
-        "the driven vehicle is grounded on the plane in both engines"
+        "the driven vehicle is grounded on the plane"
     );
 }

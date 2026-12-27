@@ -1,6 +1,10 @@
 # Bevy port plan — Starter Kit Racing (Godot → pure Rust)
 
-Status: plan only (no code written)
+**Superseded by `docs/macroquad-port-plan.md`** (the Bevy runtime was replaced by macroquad
+0.4.16 + standalone rapier3d 0.36.1 in migration slices R0–R9). This document stays as the
+historical record of the Bevy implementation landed through M8.
+
+Status: superseded (historical record; Bevy 0.20.1 implementation landed through M8)
 Source of truth: `origin/kit-Racing-godot/` (Godot 4.6, 196-line `vehicle.gd`, built-in physics on the Jolt backend)
 Reference implementation: `origin/kit-Racing-js/` (three.js + crashcat 0.0.3 imported from esm.sh, 13 JS modules)
 Physics decision: **dependency only, interchangeable backends** — one physics crate linked per build

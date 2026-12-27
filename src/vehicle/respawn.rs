@@ -3,19 +3,19 @@
 //! Uses only the `physics::*` contract services and plain state, so it works for either
 //! controller style and the linked backend.
 
-use bevy::prelude::*;
-
 use crate::config::Tuning;
-use crate::physics;
-use crate::vehicle::{VehicleBody, VehicleState};
+use crate::game::Game;
+use crate::math::Vec3;
+use crate::track::VEHICLE_SPAWN;
+use crate::vehicle::VehicleState;
 
 /// World position a fallen vehicle is returned to (JS `[3.5, 0.5, 5]`, the Godot spawn point).
-#[derive(Resource, Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RespawnPoint(pub Vec3);
 
 impl Default for RespawnPoint {
     fn default() -> Self {
-        Self(crate::track::VEHICLE_SPAWN)
+        Self(VEHICLE_SPAWN)
     }
 }
 
@@ -24,29 +24,23 @@ pub fn below_track(position: Vec3, tuning: &Tuning) -> bool {
     position.y < tuning.respawn_below_y
 }
 
-/// Exclusive fixed-step system: returns a fallen vehicle to the respawn point with zeroed
+/// Plain fixed-step update: returns a fallen vehicle to the respawn point with zeroed
 /// velocities and a reset `VehicleState` (JS: set position, zero linear and angular velocity,
 /// `linearSpeed = angularSpeed = acceleration = 0`, rotate the container back to identity).
 ///
 /// Runs after the driving controllers of the same fixed step so their writes are reset too.
-pub fn respawn_step(world: &mut World) {
-    let tuning = *world.resource::<Tuning>();
-    let point = *world.resource::<RespawnPoint>();
+pub fn update(game: &mut Game) {
+    let tuning = game.tuning;
+    let point = game.respawn_point;
+    let body = game.body;
 
-    let fallen = world
-        .query_filtered::<(Entity, &Transform), With<VehicleBody>>()
-        .iter(world)
-        .find(|(_, transform)| below_track(transform.translation, &tuning))
-        .map(|(entity, _)| entity);
-
-    let Some(body) = fallen else {
+    let position = game.physics.body_transform(body).translation;
+    if !below_track(position, &tuning) {
         return;
-    };
-
-    physics::set_body_position(world, body, point.0);
-    physics::write_linear_velocity(world, body, Vec3::ZERO);
-    physics::write_angular_velocity(world, body, Vec3::ZERO);
-    if let Some(mut state) = world.get_mut::<VehicleState>(body) {
-        *state = VehicleState::default();
     }
+
+    game.physics.set_body_position(body, point.0);
+    game.physics.write_linear_velocity(body, Vec3::ZERO);
+    game.physics.write_angular_velocity(body, Vec3::ZERO);
+    game.vehicle_state = VehicleState::default();
 }

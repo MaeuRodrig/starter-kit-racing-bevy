@@ -7,18 +7,13 @@
 //! timing from a deterministic wrapping-u32 LCG. Finally the buffer is peak-normalised to
 //! `Tuning::impact_normalize_peak`.
 //!
-//! [`ImpactSynth`] is the Bevy `Asset`/`Decodable` finite mono source wrapper used by the
-//! [`ImpactSoundMode::Synth`] one-shot path; [`spawn_impact_assets`] renders the two hardness
-//! sets × `Tuning::impact_variations` seeded variations into `Assets<ImpactSynth>` (the JS
-//! `createImpactBuffer(ctx, i + 1, 0.4)` / `(ctx, i + 4, 1.0)` inventory at three variations).
+//! [`ImpactSynth`] is a plain finite mono buffer used by the [`ImpactSoundMode::Synth`]
+//! one-shot path; [`ImpactSynthBank`] renders the two hardness sets × `Tuning::impact_variations`
+//! seeded variations (the JS `createImpactBuffer(ctx, i + 1, 0.4)` / `(ctx, i + 4, 1.0)`
+//! inventory at three variations).
 
 use std::f32::consts::{PI, TAU};
-use std::num::NonZero;
 use std::sync::Arc;
-use std::time::Duration;
-
-use bevy::audio::{ChannelCount, Decodable, Sample, SampleRate, Source};
-use bevy::prelude::{Asset, Assets, Handle, Resource, TypePath, World};
 
 use crate::config::Tuning;
 
@@ -375,9 +370,9 @@ pub fn impact_set_index(relative_speed: f32, tuning: &Tuning) -> usize {
     }
 }
 
-/// Bevy audio asset for one procedural impact buffer: a finite mono source replacing the
-/// `impact.ogg` sample in [`ImpactSoundMode::Synth`].
-#[derive(Asset, TypePath, Clone)]
+/// One procedural impact buffer: finite mono `f32` samples replacing the `impact.ogg` sample in
+/// [`ImpactSoundMode::Synth`]. Cloning shares the sample storage through an `Arc`.
+#[derive(Clone)]
 pub struct ImpactSynth {
     /// Rendered mono `f32` samples (`create_impact_buffer` output).
     pub samples: Arc<[f32]>,
@@ -385,58 +380,26 @@ pub struct ImpactSynth {
     pub sample_rate: u32,
 }
 
-impl Decodable for ImpactSynth {
-    type Decoder = ImpactSynthDecoder;
-
-    fn decoder(&self) -> Self::Decoder {
-        ImpactSynthDecoder {
-            samples: Arc::clone(&self.samples),
-            index: 0,
-            sample_rate: self.sample_rate,
+impl ImpactSynth {
+    /// Creates an impact buffer from rendered mono samples at `sample_rate`.
+    #[must_use]
+    pub fn new(samples: Vec<f32>, sample_rate: u32) -> Self {
+        Self {
+            samples: Arc::from(samples),
+            sample_rate: sample_rate.max(1),
         }
     }
-}
 
-/// Finite mono decoder for [`ImpactSynth`]: yields the stored samples then `None`.
-pub struct ImpactSynthDecoder {
-    samples: Arc<[f32]>,
-    index: usize,
-    sample_rate: u32,
-}
-
-impl Iterator for ImpactSynthDecoder {
-    type Item = Sample;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let sample = *self.samples.get(self.index)?;
-        self.index += 1;
-        Some(sample)
-    }
-}
-
-impl Source for ImpactSynthDecoder {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-
-    fn channels(&self) -> ChannelCount {
-        ChannelCount::new(1).unwrap_or(NonZero::<u16>::MIN)
-    }
-
-    fn sample_rate(&self) -> SampleRate {
-        SampleRate::new(self.sample_rate.max(1)).unwrap_or(NonZero::<u32>::MIN)
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        let samples = self.samples.len();
-        let sample_rate = self.sample_rate.max(1);
-        Some(Duration::from_secs_f64(samples as f64 / sample_rate as f64))
+    /// Buffer duration in seconds (`samples / sample_rate`).
+    #[must_use]
+    pub fn duration_seconds(&self) -> f32 {
+        self.samples.len() as f32 / self.sample_rate.max(1) as f32
     }
 }
 
 /// Which impact source is audible: the Godot `impact.ogg` sample is the default; `Synth` spawns
 /// the procedural [`ImpactSynth`] buffers from an [`ImpactSynthBank`].
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ImpactSoundMode {
     /// Godot `ImpactSound` sample playback (`impact.ogg`), the default.
     #[default]
@@ -445,74 +408,66 @@ pub enum ImpactSoundMode {
     Synth,
 }
 
-/// Rendered procedural impact assets: two hardness sets × `Tuning::impact_variations` seeded
+/// Rendered procedural impact buffers: two hardness sets × `Tuning::impact_variations` seeded
 /// variations plus the deterministic variation cursor.
-#[derive(Resource, Clone)]
+#[derive(Clone)]
 pub struct ImpactSynthBank {
-    /// Handles ordered soft variations `0..variations`, then hard variations
+    /// Buffers ordered soft variations `0..variations`, then hard variations
     /// `variations..2 * variations`.
-    pub handles: Vec<Handle<ImpactSynth>>,
+    pub buffers: Vec<ImpactSynth>,
     /// Next variation counter; incremented once per pick and wrapped modulo
     /// `Tuning::impact_variations`.
     pub next_variation: usize,
 }
 
 impl ImpactSynthBank {
-    /// Picks the next deterministic impact handle: set index from
+    /// Renders the two hardness sets × `Tuning::impact_variations` seeded variations at
+    /// [`IMPACT_SAMPLE_RATE`].
+    ///
+    /// Soft seeds are `1..=variations` with `Tuning::impact_hardness_soft`; hard seeds are
+    /// `variations + 1..=2 * variations` with `Tuning::impact_hardness_hard` (JS
+    /// `createImpactBuffer(ctx, i + 1, 0.4)` and `(ctx, i + 4, 1.0)` at three variations).
+    #[must_use]
+    pub fn new(tuning: &Tuning) -> Self {
+        let variations = tuning.impact_variations;
+        let mut buffers = Vec::with_capacity(variations * 2);
+        for i in 0..variations {
+            let samples = create_impact_buffer(
+                IMPACT_SAMPLE_RATE,
+                (i + 1) as u32,
+                tuning.impact_hardness_soft,
+                tuning,
+            );
+            buffers.push(ImpactSynth::new(samples, IMPACT_SAMPLE_RATE));
+        }
+        for i in 0..variations {
+            let samples = create_impact_buffer(
+                IMPACT_SAMPLE_RATE,
+                (variations + i + 1) as u32,
+                tuning.impact_hardness_hard,
+                tuning,
+            );
+            buffers.push(ImpactSynth::new(samples, IMPACT_SAMPLE_RATE));
+        }
+        Self {
+            buffers,
+            next_variation: 0,
+        }
+    }
+
+    /// Picks the next deterministic impact buffer index: set index from
     /// [`impact_set_index`] (`0` soft, `impact_variations` hard), variation
     /// `next_variation % impact_variations`, then increments `next_variation`.
-    pub fn handle_for(&mut self, relative_speed: f32, tuning: &Tuning) -> Handle<ImpactSynth> {
+    pub fn pick_index(&mut self, relative_speed: f32, tuning: &Tuning) -> usize {
         let variations = tuning.impact_variations.max(1);
         let variation = self.next_variation % variations;
         self.next_variation = self.next_variation.wrapping_add(1);
-        let index = impact_set_index(relative_speed, tuning) + variation;
-        self.handles.get(index).cloned().unwrap_or_default()
+        impact_set_index(relative_speed, tuning) + variation
     }
-}
 
-/// Renders the two hardness sets × `Tuning::impact_variations` seeded variations into
-/// `Assets<ImpactSynth>` at [`IMPACT_SAMPLE_RATE`] and returns the [`ImpactSynthBank`].
-///
-/// Soft seeds are `1..=variations` with `Tuning::impact_hardness_soft`; hard seeds are
-/// `variations + 1..=2 * variations` with `Tuning::impact_hardness_hard` (JS
-/// `createImpactBuffer(ctx, i + 1, 0.4)` and `(ctx, i + 4, 1.0)` at three variations).
-///
-/// Requires `Assets<ImpactSynth>` initialized (`App::add_audio_source::<ImpactSynth>()`).
-pub fn spawn_impact_assets(world: &mut World, tuning: &Tuning) -> ImpactSynthBank {
-    let variations = tuning.impact_variations;
-    let mut handles = Vec::with_capacity(variations * 2);
-    for i in 0..variations {
-        let samples = create_impact_buffer(
-            IMPACT_SAMPLE_RATE,
-            (i + 1) as u32,
-            tuning.impact_hardness_soft,
-            tuning,
-        );
-        let handle = world
-            .resource_mut::<Assets<ImpactSynth>>()
-            .add(ImpactSynth {
-                samples: Arc::from(samples),
-                sample_rate: IMPACT_SAMPLE_RATE,
-            });
-        handles.push(handle);
-    }
-    for i in 0..variations {
-        let samples = create_impact_buffer(
-            IMPACT_SAMPLE_RATE,
-            (variations + i + 1) as u32,
-            tuning.impact_hardness_hard,
-            tuning,
-        );
-        let handle = world
-            .resource_mut::<Assets<ImpactSynth>>()
-            .add(ImpactSynth {
-                samples: Arc::from(samples),
-                sample_rate: IMPACT_SAMPLE_RATE,
-            });
-        handles.push(handle);
-    }
-    ImpactSynthBank {
-        handles,
-        next_variation: 0,
+    /// Picks the next deterministic impact buffer (cloned `Arc` storage) for `relative_speed`.
+    pub fn pick(&mut self, relative_speed: f32, tuning: &Tuning) -> Option<ImpactSynth> {
+        let index = self.pick_index(relative_speed, tuning);
+        self.buffers.get(index).cloned()
     }
 }

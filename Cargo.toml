@@ -13,36 +13,22 @@ name = "starter_kit_racing"
 path = "src/main.rs"
 
 [features]
-default = ["avian"]
-avian = ["dep:avian3d"]
-rapier = ["dep:bevy_rapier3d"]
+default = ["rapier"]
+rapier = ["dep:rapier3d"]
 
 [dependencies]
-# Bevy 0.20.1 as planned. The default feature set expands `3d` -> `default_platform`, which pulls
-# `wayland` (needs the `wayland-client` system library) and `bevy_gilrs` (needs `libudev`);
-# neither system library exists on the build host, so the same 3D surface is declared explicitly
-# below without them. Audio (`bevy_audio` + `vorbis` for the M7 `AudioPlugin`, custom streaming
-# synth source and OGG samples) is enabled; the M8 `gamepad`/`touch` input features are enabled
-# without the OS gamepad backend (`bevy_gilrs` stays off) and `wayland` comes back when the host
-# provides those libraries.
-bevy = { version = "0.20.1", default-features = false, features = [
-  "std",
-  "default_app",
-  "multi_threaded",
-  "bevy_winit",
-  "x11",
-  "bevy_window",
-  "3d_bevy_render",
-  "scene",
-  "picking",
-  "png",
-  "bevy_audio",
-  "vorbis",
-  "gamepad",
-  "touch",
-] }
-avian3d = { version = "0.8", optional = true }
-bevy_rapier3d = { version = "0.37", optional = true }
-# M8 map codec: serde derives on the track cell data and serde_json for the map JSON form.
+# macroquad 0.4.16 with its default features off (no quad-snd audio; see
+# docs/macroquad-port-plan.md §3.6 for the cpal/lewton audio path).
+macroquad = { version = "0.4.16", default-features = false }
+# Standalone rapier3d physics backend, default features only (dim3, f32, std); no parallel,
+# enhanced-determinism or simd8 (plan §7).
+rapier3d = { version = "0.36.1", optional = true }
+gltf = "1.4.1"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+cpal = "0.18.2"
+# OGG Vorbis decoding (plan §3.6 allows symphonia 0.6.1 or lewton 0.10.2; symphonia with only
+# the `vorbis` feature ships no OGG container demuxer, so lewton is the shipped decoder).
+lewton = "0.10.2"
+gilrs = "0.11.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

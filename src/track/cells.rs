@@ -2,8 +2,9 @@
 //! copied from the JS reference (`origin/kit-Racing-js/js/Track.js` `TRACK_CELLS`). No logic
 //! beyond the pure placement math the Godot `GridMap` (cell 9.99 m, scale 0.75, y −0.5) applies.
 
-use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
+
+use crate::math::Vec3;
 
 /// Raw Godot `GridMap` cell size in metres (JS `CELL_RAW` 9.99).
 pub const CELL_RAW: f32 = 9.99;

@@ -1,41 +1,32 @@
-//! Headless track tests for plan milestone M1 (S2, S3, S8).
+//! Headless track tests (plan §4 R3, §5).
 //!
 //! Layout data (`cells.rs`) and the collider recipe (`colliders.rs`) are checked against golden
 //! numbers derived from the JS reference (`origin/kit-Racing-js/js/Track.js`,
 //! `origin/kit-Racing-js/js/Physics.js`); the spawn and wall-collision acceptance checks run on the
-//! real physics backend with `MinimalPlugins`.
+//! real physics backend with plain `PhysicsWorld`/`Game` values.
 
-use std::path::Path;
-use std::time::Duration;
-
-use bevy::asset::AssetPlugin;
-use bevy::audio::AudioSource;
-use bevy::gltf::GltfPlugin;
-use bevy::image::ImagePlugin;
-use bevy::mesh::MeshPlugin;
-use bevy::prelude::*;
-use bevy::scene::ScenePlugin;
-use bevy::time::TimeUpdateStrategy;
-use bevy::transform::TransformPlugin;
-use bevy::world_serialization::{WorldAssetRoot, WorldSerializationPlugin};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use starter_kit_racing::config::Tuning;
-use starter_kit_racing::physics::{
-    self, BodyConfig, BodyShape, ImpactQueue, PhysicsBackendPlugin, PhysicsStepSet, VEHICLE_LAYER,
-};
-use starter_kit_racing::scene_assets::AssetHandles;
+use starter_kit_racing::game::Game;
+use starter_kit_racing::game::lap_timer::LapTimer;
+use starter_kit_racing::gfx::assets::ModelLibrary;
+use starter_kit_racing::math::{Quat, Vec3};
+use starter_kit_racing::physics::{BodyHandle, PhysicsWorld};
 use starter_kit_racing::track::cells::{
     CELL_RAW, CELL_SIZE, GRID_SCALE, TRACK_CELLS, TRACK_VISUAL_Y, TrackCell, TrackCellKind,
     TrackOrient,
 };
 use starter_kit_racing::track::colliders::{StaticBoxSpec, WALL_Y, cell_collider_specs};
-use starter_kit_racing::track::decor::{self, NPC_TRUCKS, StaticNpc};
+use starter_kit_racing::track::decor::{self, NPC_TRUCKS};
 use starter_kit_racing::track::{
-    TrackCellVisual, TrackCollider, TrackSpawn, colliders, spawn_track, spawn_track_visuals,
+    self, StaticVisual, TrackSpawn, colliders, spawn_track, spawn_track_visuals,
 };
-use starter_kit_racing::vehicle::{
-    ControllerStyle, GroundRay, VehicleBody, VehicleInput, VehicleState, arcade,
-};
+use starter_kit_racing::vehicle::{ControllerStyle, VehicleState, arcade};
+
+const DT: f32 = 1.0 / 60.0;
 
 /// JS `TRACK_CELLS` verbatim (grid x, grid z, kind, orient code).
 const JS_TRACK_CELLS: [(i32, i32, TrackCellKind, TrackOrient); 16] = [
@@ -56,6 +47,64 @@ const JS_TRACK_CELLS: [(i32, i32, TrackCellKind, TrackOrient); 16] = [
     (-1, 2, TrackCellKind::Straight, TrackOrient::Deg90),
     (0, 2, TrackCellKind::Corner, TrackOrient::Deg270),
 ];
+
+/// Unique temporary directory removed when the test ends (only files this test created).
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "starter_kit_racing_track_{}_{label}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("the unique temp directory is created");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn assets_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("assets")
+}
+
+fn load_models() -> ModelLibrary {
+    ModelLibrary::load(&assets_root()).expect("all 13 GLB models parse headless")
+}
+
+/// Builds a headless game with an isolated lap timer storage directory.
+fn headless_game(style: ControllerStyle) -> (Game, TempDir) {
+    let dir = TempDir::new("game");
+    let tuning = Tuning::default();
+    let timer = LapTimer::new(&TRACK_CELLS, "", dir.path());
+    let game = Game::with_style(tuning, style, timer);
+    (game, dir)
+}
+
+fn assert_vec3_close(actual: Vec3, expected: Vec3, tolerance: f32, label: &str) {
+    assert!(
+        (actual - expected).length() < tolerance,
+        "{label}: expected {expected:?}, got {actual:?}"
+    );
+}
+
+fn assert_rotation_close(actual: Quat, expected: Quat, label: &str) {
+    assert!(
+        actual.dot(expected).abs() > 0.9999,
+        "{label}: expected rotation {expected:?}, got {actual:?}"
+    );
+}
 
 #[test]
 fn default_layout_matches_the_js_track_cells_table() {
@@ -136,20 +185,6 @@ fn cell_world_placement_uses_gridmap_scale_and_offset() {
     assert!((center.x - -18.73125).abs() < 1e-4, "x = {}", center.x);
     assert!((center.z - -18.73125).abs() < 1e-4, "z = {}", center.z);
     assert!((corner.yaw() - core::f32::consts::FRAC_PI_2).abs() < 1e-6);
-}
-
-fn assert_vec3_close(actual: Vec3, expected: Vec3, tolerance: f32, label: &str) {
-    assert!(
-        (actual - expected).length() < tolerance,
-        "{label}: expected {expected:?}, got {actual:?}"
-    );
-}
-
-fn assert_rotation_close(actual: Quat, expected: Quat, label: &str) {
-    assert!(
-        actual.dot(expected).abs() > 0.9999,
-        "{label}: expected rotation {expected:?}, got {actual:?}"
-    );
 }
 
 #[test]
@@ -327,57 +362,31 @@ fn default_layout_emits_86_collider_specs() {
     );
 }
 
-fn physics_app() -> App {
-    let tuning = Tuning::default();
-    let mut app = App::new();
-    app.add_plugins((
-        MinimalPlugins,
-        TransformPlugin,
-        PhysicsBackendPlugin,
-        AssetPlugin::default(),
-        MeshPlugin,
-        ScenePlugin,
-    ));
-    app.insert_resource(tuning);
-    app.insert_resource(Time::<Fixed>::from_hz(tuning.fixed_hz));
-    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
-        1.0 / 60.0,
-    )));
-    app.finish();
-    app.update();
-    app
-}
-
 #[test]
 fn spawn_track_colliders_places_every_wall_box_in_the_world() {
-    let mut app = physics_app();
-    let entities = colliders::spawn_track_colliders(app.world_mut(), TRACK_CELLS.as_slice());
-    assert_eq!(entities.len(), 86, "all 86 wall boxes are spawned");
-    let colliders = app
-        .world_mut()
-        .query_filtered::<Entity, With<TrackCollider>>()
-        .iter(app.world())
-        .count();
+    let mut physics = PhysicsWorld::new();
+    let handles = colliders::spawn_track_colliders(&mut physics, TRACK_CELLS.as_slice());
+    assert_eq!(handles.len(), 86, "all 86 wall boxes are spawned");
+    let unique: BTreeSet<BodyHandle> = handles.iter().copied().collect();
     assert_eq!(
-        colliders, 86,
-        "every spawned wall carries the TrackCollider marker"
+        unique.len(),
+        86,
+        "every spawned wall has its own body handle"
     );
 
     // Probe the world through the physics contract: a downward ray over a wall centre hits the
     // wall top (y = 1.0 + 1.125), while the cell interior only sees the 60×60 ground plane.
     // The contract guarantees scene queries see freshly spawned colliders after one fixed step
-    // (the Rapier backend initializes them in its sync pass), so step the app first.
-    app.update();
-    app.update();
-    let world = app.world_mut();
-    let wall_top = physics::probe_ray(
-        world,
-        Vec3::new(0.18375, 5.0, 3.74625),
-        Dir3::NEG_Y,
-        10.0,
-        entities[0],
-    )
-    .expect("the finish wall 0 box is a real collider");
+    // (the backend initializes them in its sync pass), so step first.
+    physics.step(DT);
+    let wall_top = physics
+        .probe_ray(
+            Vec3::new(0.18375, 5.0, 3.74625),
+            Vec3::NEG_Y,
+            10.0,
+            handles[0],
+        )
+        .expect("the finish wall 0 box is a real collider");
     assert!(
         (wall_top.point.y - 2.125).abs() < 0.05,
         "wall top sits at y = wallY + half height = 2.125, got {}",
@@ -385,99 +394,50 @@ fn spawn_track_colliders_places_every_wall_box_in_the_world() {
     );
 }
 
-/// Headless app with the asset pipeline (GLB scenes) and the physics backend.
-fn asset_physics_app() -> App {
-    let tuning = Tuning::default();
-    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
-    let mut app = App::new();
-    app.add_plugins((
-        MinimalPlugins,
-        TransformPlugin,
-        PhysicsBackendPlugin,
-        AssetPlugin {
-            file_path: assets.to_string_lossy().into_owned(),
-            ..default()
-        },
-        ImagePlugin::default(),
-        MeshPlugin,
-        ScenePlugin,
-        GltfPlugin::default(),
-        WorldSerializationPlugin,
-    ));
-    app.init_asset::<StandardMaterial>();
-    app.init_asset::<AudioSource>();
-    app.insert_resource(tuning);
-    app.insert_resource(Time::<Fixed>::from_hz(tuning.fixed_hz));
-    app.insert_resource(ControllerStyle::Arcade);
-    app.init_resource::<VehicleInput>();
-    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
-        1.0 / 60.0,
-    )));
-    app.add_systems(
-        FixedUpdate,
-        arcade::drive
-            .in_set(PhysicsStepSet::PreStep)
-            .run_if(resource_equals(ControllerStyle::Arcade)),
-    );
-    app.finish();
-    app.update();
-    app
-}
-
 #[test]
 fn spawn_track_visuals_place_each_cell_with_gridmap_scale_and_yaw() {
-    let mut app = asset_physics_app();
-    let handles = AssetHandles::load(app.world().resource::<AssetServer>());
-    let visuals = spawn_track_visuals(app.world_mut(), &handles, TRACK_CELLS.as_slice());
-    assert_eq!(visuals.len(), 16, "one GLB scene root per track cell");
-
-    let marked = app
-        .world_mut()
-        .query_filtered::<Entity, With<TrackCellVisual>>()
-        .iter(app.world())
-        .count();
-    assert_eq!(
-        marked, 16,
-        "every cell visual carries the TrackCellVisual marker"
-    );
+    let models = load_models();
+    let visuals: Vec<StaticVisual> = spawn_track_visuals(&models, TRACK_CELLS.as_slice());
+    assert_eq!(visuals.len(), 16, "one model placement per track cell");
+    for (visual, cell) in visuals.iter().zip(TRACK_CELLS.iter()) {
+        assert_eq!(
+            visual.model,
+            cell.kind.model_name(),
+            "cell visual uses its cell kind's GLB model"
+        );
+        assert!(
+            models.model(visual.model).is_some(),
+            "cell model {} is loaded from the parsed library",
+            visual.model
+        );
+    }
 
     // TRACK_CELLS[10] is the Finish cell at grid (0, 0): centre (3.74625, -0.125, 3.74625).
     let finish = visuals[10];
-    let transform = *app
-        .world()
-        .get::<Transform>(finish)
-        .expect("cell visual has a Transform");
     assert_vec3_close(
-        transform.translation,
+        finish.transform.translation,
         Vec3::new(3.74625, -0.125, 3.74625),
         1e-3,
         "finish cell centre uses the GridMap placement",
     );
     assert_vec3_close(
-        transform.scale,
+        finish.transform.scale,
         Vec3::splat(GRID_SCALE),
         1e-6,
         "cell visual carries the 0.75 GridMap scale",
     );
-    assert_rotation_close(transform.rotation, Quat::IDENTITY, "finish cell yaw");
-    assert!(
-        app.world().get::<WorldAssetRoot>(finish).is_some(),
-        "cell visual is a GLB scene root"
-    );
+    assert_rotation_close(finish.transform.rotation, Quat::IDENTITY, "finish cell yaw");
 
     // TRACK_CELLS[0] is the Corner cell at grid (-3, -3), orientation 90°.
-    let corner = *app
-        .world()
-        .get::<Transform>(visuals[0])
-        .expect("corner visual transform");
+    let corner = visuals[0];
     assert_vec3_close(
-        corner.translation,
+        corner.transform.translation,
         Vec3::new(-18.73125, -0.125, -18.73125),
         1e-3,
         "corner cell centre",
     );
     assert_rotation_close(
-        corner.rotation,
+        corner.transform.rotation,
         Quat::from_rotation_y(core::f32::consts::FRAC_PI_2),
         "corner cell yaw is 90 degrees",
     );
@@ -485,43 +445,33 @@ fn spawn_track_visuals_place_each_cell_with_gridmap_scale_and_yaw() {
 
 #[test]
 fn three_static_npc_trucks_are_placed_from_the_js_table() {
-    let mut app = asset_physics_app();
-    let handles = AssetHandles::load(app.world().resource::<AssetServer>());
-    let npcs = decor::spawn_npc_trucks(app.world_mut(), &handles);
+    let models = load_models();
+    let npcs = decor::spawn_npc_trucks(&models);
     assert_eq!(npcs.len(), 3, "3 static NPC trucks are placed");
 
-    let marked = app
-        .world_mut()
-        .query_filtered::<Entity, With<StaticNpc>>()
-        .iter(app.world())
-        .count();
-    assert_eq!(marked, 3, "every NPC truck carries the StaticNpc marker");
-
-    for (entity, spec) in npcs.iter().zip(NPC_TRUCKS.iter()) {
-        let transform = *app
-            .world()
-            .get::<Transform>(*entity)
-            .expect("NPC truck has a Transform");
+    for (visual, spec) in npcs.iter().zip(NPC_TRUCKS.iter()) {
         assert_vec3_close(
-            transform.translation,
+            visual.transform.translation,
             spec.position,
             1e-4,
             "NPC truck sits at the JS position",
         );
         assert_rotation_close(
-            transform.rotation,
+            visual.transform.rotation,
             Quat::from_rotation_y((spec.yaw_degrees + 180.0).to_radians()),
             "NPC truck yaw is rotDeg + 180",
         );
         assert_vec3_close(
-            transform.scale,
+            visual.transform.scale,
             Vec3::splat(0.5),
             1e-6,
             "NPC truck uses the 0.5 vehicle root scale",
         );
+        assert_eq!(visual.model, spec.model);
         assert!(
-            app.world().get::<WorldAssetRoot>(*entity).is_some(),
-            "NPC truck is a GLB scene root"
+            models.model(visual.model).is_some(),
+            "NPC truck model {} is loaded from the parsed library",
+            visual.model
         );
     }
 
@@ -532,16 +482,18 @@ fn three_static_npc_trucks_are_placed_from_the_js_table() {
 
 #[test]
 fn spawn_track_builds_16_cell_visuals_86_colliders_and_3_npc_trucks() {
-    let mut app = asset_physics_app();
-    let handles = AssetHandles::load(app.world().resource::<AssetServer>());
+    let models = load_models();
+    let mut physics = PhysicsWorld::new();
     let TrackSpawn {
         visuals,
-        colliders: collider_entities,
+        colliders: collider_handles,
         npcs,
-    } = spawn_track(app.world_mut(), &handles);
+    } = spawn_track(&mut physics, TRACK_CELLS.as_slice(), &models);
     assert_eq!(visuals.len(), 16, "16 cell visuals");
-    assert_eq!(collider_entities.len(), 86, "86 static wall boxes");
+    assert_eq!(collider_handles.len(), 86, "86 static wall boxes");
     assert_eq!(npcs.len(), 3, "3 static NPC trucks");
+    let unique: BTreeSet<BodyHandle> = collider_handles.iter().copied().collect();
+    assert_eq!(unique.len(), 86, "each static wall has its own body handle");
     assert_eq!(
         TRACK_CELLS
             .iter()
@@ -552,60 +504,51 @@ fn spawn_track_builds_16_cell_visuals_86_colliders_and_3_npc_trucks() {
     );
 }
 
-/// Spawns the 60×60 ground plane with its top face at y = 0 (same as `src/main.rs`).
-fn spawn_ground(app: &mut App) {
-    let tuning = Tuning::default();
-    let world = app.world_mut();
-    let ground = physics::spawn_static_cuboid(
-        world,
-        Vec3::new(30.0, 0.5, 30.0),
-        tuning.ground_friction,
-        tuning.ground_restitution,
-    );
-    physics::set_body_position(world, ground, Vec3::new(0.0, -0.5, 0.0));
-}
+#[test]
+fn ground_plane_spawns_a_60x60_collider_with_its_top_at_y_zero() {
+    assert_eq!(track::GROUND_HALF_EXTENTS, Vec3::new(30.0, 0.5, 30.0));
+    assert_eq!(track::GROUND_SURFACE_Y, 0.0);
 
-/// Spawns the arcade sphere body at `at` with its ground ray and an initial model heading.
-fn spawn_vehicle(app: &mut App, at: Vec3, heading: f32) -> Entity {
-    let tuning = Tuning::default();
-    let world = app.world_mut();
-    let body = physics::spawn_body(
-        world,
-        BodyConfig {
-            shape: BodyShape::Sphere {
-                radius: tuning.sphere_radius,
-            },
-            mass: tuning.body_mass,
-            friction: tuning.body_friction,
-            restitution: tuning.body_restitution,
-            gravity_scale: tuning.body_gravity_scale,
-            linear_damping: tuning.body_linear_damping,
-            angular_damping: tuning.body_angular_damping,
-            ccd: tuning.body_ccd,
-            layer: VEHICLE_LAYER,
-        },
+    let (mut game, _dir) = headless_game(ControllerStyle::Arcade);
+    let ground = track::spawn_ground_plane(&mut game);
+    assert_eq!(
+        game.track.ground,
+        Some(ground),
+        "the ground body handle is retained on the track state"
     );
-    physics::set_body_position(world, body, at);
-    world.entity_mut(body).insert((
-        VehicleBody,
-        GroundRay {
-            origin: tuning.ground_ray_origin,
-            dir: Dir3::NEG_Y,
-            max: tuning.ground_ray_length,
-        },
-        VehicleState {
-            heading,
-            ..default()
-        },
-    ));
-    body
+
+    // Scene queries observe freshly spawned colliders after one fixed step.
+    game.physics.step(DT);
+    let hit = game
+        .physics
+        .probe_ray(Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y, 10.0, game.body)
+        .expect("the ground plane is a real collider");
+    assert!(
+        (hit.point.y - track::GROUND_SURFACE_Y).abs() < 0.01,
+        "ground top face sits at y = 0, got {}",
+        hit.point.y
+    );
+
+    let edge_hit = game
+        .physics
+        .probe_ray(Vec3::new(29.9, 5.0, 0.0), Vec3::NEG_Y, 10.0, game.body)
+        .expect("the ground plane extends to x = 30");
+    assert!((edge_hit.point.y - track::GROUND_SURFACE_Y).abs() < 0.01);
+
+    let off_plane = game
+        .physics
+        .probe_ray(Vec3::new(31.0, 5.0, 0.0), Vec3::NEG_Y, 10.0, game.body);
+    assert!(
+        off_plane.is_none(),
+        "there is no ground beyond the 60x60 plane: {off_plane:?}"
+    );
 }
 
 #[test]
 fn vehicle_hits_a_track_wall_and_does_not_escape() {
-    let mut app = asset_physics_app();
-    spawn_ground(&mut app);
-    let wall_boxes = colliders::spawn_track_colliders(app.world_mut(), TRACK_CELLS.as_slice());
+    let (mut game, _dir) = headless_game(ControllerStyle::Arcade);
+    track::spawn_ground_plane(&mut game);
+    let wall_boxes = colliders::spawn_track_colliders(&mut game.physics, TRACK_CELLS.as_slice());
     assert_eq!(wall_boxes.len(), 86, "the full default track is in place");
 
     // TRACK_CELLS[9] is the Straight cell at grid (-2, 0), orientation 180°: its corridor runs
@@ -625,30 +568,22 @@ fn vehicle_hits_a_track_wall_and_does_not_escape() {
     let far_inner_face = center.x - (4.75 - 0.25) * GRID_SCALE;
 
     // Heading π/2 turns the drive axis so the sphere rolls toward +X, straight into the wall.
-    let vehicle = spawn_vehicle(
-        &mut app,
-        Vec3::new(center.x, 0.5, center.z),
-        core::f32::consts::FRAC_PI_2,
-    );
-    {
-        let mut input = app.world_mut().resource_mut::<VehicleInput>();
-        input.throttle = 1.0;
-        input.steer = 0.0;
-    }
+    game.physics
+        .set_body_position(game.body, Vec3::new(center.x, 0.5, center.z));
+    game.vehicle_state = VehicleState {
+        heading: core::f32::consts::FRAC_PI_2,
+        ..Default::default()
+    };
+    game.input.throttle = 1.0;
+    game.input.steer = 0.0;
 
     for _ in 0..600 {
-        app.update();
+        arcade::drive(&mut game);
+        game.physics.step(DT);
     }
 
-    let position = app
-        .world()
-        .get::<Transform>(vehicle)
-        .expect("vehicle has a Transform")
-        .translation;
-    let state = *app
-        .world()
-        .get::<VehicleState>(vehicle)
-        .expect("vehicle has a VehicleState");
+    let position = game.physics.body_transform(game.body).translation;
+    let state = game.vehicle_state;
 
     assert!(
         position.x > center.x + 0.5,
@@ -678,13 +613,10 @@ fn vehicle_hits_a_track_wall_and_does_not_escape() {
     );
     assert!(state.grounded, "the vehicle is grounded against the wall");
 
-    let impacts = {
-        let mut queue = app.world_mut().resource_mut::<ImpactQueue>();
-        physics::take_impacts(&mut queue)
-    };
+    let impacts = game.physics.take_impacts();
     let wall_impact = impacts
         .iter()
-        .find(|event| event.body == vehicle && event.relative_speed > 0.5)
+        .find(|event| event.body == game.body && event.relative_speed > 0.5)
         .unwrap_or_else(|| {
             panic!("the wall contact produced an impact event for the vehicle: {impacts:?}")
         });

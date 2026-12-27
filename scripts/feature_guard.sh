@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Feature-guard check (plan §5 M0 acceptance, §6): a build with zero or with two physics backends
-# must fail, and the failure must carry the contract's compile_error! message.
+# Feature-guard check (plan §5, §7): the single `rapier` physics backend is the default; a build
+# with zero backends must fail and carry the contract's compile_error! message, while the default
+# build and the explicit `rapier` feature must succeed.
 #
 # Usage: scripts/feature_guard.sh
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-# Reuses the normal target directory so the shared dependency graph is not rebuilt.
 check_fails_with() {
   local label="$1" expected="$2"
   shift 2
@@ -30,6 +30,19 @@ check_fails_with() {
   echo "OK ($label): failed as expected with: $expected"
 }
 
+check_succeeds() {
+  local label="$1"
+  shift
+
+  if cargo check --quiet "$@"; then
+    echo "OK ($label): cargo check --quiet $* succeeded"
+  else
+    echo "FAIL ($label): cargo check --quiet $* failed" >&2
+    return 1
+  fi
+}
+
 check_fails_with "zero backends" "no physics backend selected" --no-default-features
-check_fails_with "two backends" "two physics backends selected" --features avian,rapier
+check_succeeds "default features"
+check_succeeds "rapier feature" --features rapier
 echo "feature guards OK"

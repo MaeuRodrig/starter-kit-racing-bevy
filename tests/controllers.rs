@@ -1,31 +1,51 @@
-//! Headless controller suite (plan §6): both `ControllerStyle`s on the linked backend.
-//!
-//! Runs under both features: `cargo test` (avian) and
-//! `cargo test --no-default-features --features rapier`.
+//! Headless controller suite (plan §6): the pure controller seam, the ordered controller
+//! dispatch, both controller styles on the linked physics backend and the runtime style switch.
 
-use std::time::Duration;
-
-use bevy::asset::AssetPlugin;
-use bevy::mesh::MeshPlugin;
-use bevy::prelude::*;
-use bevy::scene::ScenePlugin;
-use bevy::time::TimeUpdateStrategy;
-use bevy::transform::TransformPlugin;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use starter_kit_racing::config::Tuning;
-use starter_kit_racing::physics::{
-    self, BodyShape, PhysicsBackendPlugin, PhysicsStepSet, VEHICLE_LAYER, VehicleVisualTransform,
-};
-use starter_kit_racing::vehicle::controller::{self, ActiveController};
+use starter_kit_racing::game::Game;
+use starter_kit_racing::game::lap_timer::LapTimer;
+use starter_kit_racing::math::{Quat, Transform, Vec3};
+use starter_kit_racing::physics::{BodyShape, VEHICLE_LAYER};
+use starter_kit_racing::track::cells::TRACK_CELLS;
+use starter_kit_racing::vehicle::controller;
 use starter_kit_racing::vehicle::{
-    ControllerStyle, GroundRay, Vehicle, VehicleBody, VehicleInput, VehicleState, arcade,
-    suspension,
+    ControllerStyle, VehicleInput, VehicleState, model_offset_y_for, model_transform_for,
 };
 
-const FIXED_DT_SECS: f64 = 1.0 / 60.0;
+const DT: f32 = 1.0 / 60.0;
 /// Golden tolerance for float comparisons (plan §6).
 const TOL: f32 = 1e-4;
 const GROUND_HALF_EXTENTS: Vec3 = Vec3::new(30.0, 0.5, 30.0);
+
+/// Unique temporary directory removed when the test ends (only files this test created).
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "starter_kit_racing_controllers_{}_{label}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("the unique temp directory is created");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
 
 fn assert_close(actual: f32, expected: f32, what: &str) {
     assert!(
@@ -34,85 +54,82 @@ fn assert_close(actual: f32, expected: f32, what: &str) {
     );
 }
 
-fn headless_app(style: ControllerStyle) -> App {
+/// Builds a headless game for `style` with an isolated lap timer storage directory.
+fn headless_game(style: ControllerStyle) -> (Game, TempDir) {
+    let dir = TempDir::new("game");
     let tuning = Tuning::default();
-    let mut app = App::new();
-    app.add_plugins((
-        MinimalPlugins,
-        TransformPlugin,
-        PhysicsBackendPlugin,
-        AssetPlugin::default(),
-        MeshPlugin,
-        ScenePlugin,
-    ));
-    app.init_asset::<StandardMaterial>();
-    app.insert_resource(tuning);
-    app.insert_resource(Time::<Fixed>::from_hz(tuning.fixed_hz));
-    app.insert_resource(style);
-    app.init_resource::<VehicleInput>();
-    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
-        FIXED_DT_SECS,
-    )));
-    app.add_systems(
-        FixedUpdate,
-        (
-            controller::apply_style_switch.before(PhysicsStepSet::PreStep),
-            arcade::drive
-                .in_set(PhysicsStepSet::PreStep)
-                .run_if(resource_equals(ControllerStyle::Arcade)),
-            suspension::drive
-                .in_set(PhysicsStepSet::PreStep)
-                .run_if(resource_equals(ControllerStyle::Suspension)),
-        ),
-    );
-    app.finish();
-    app
+    let timer = LapTimer::new(&TRACK_CELLS, "", dir.path());
+    let game = Game::with_style(tuning, style, timer);
+    (game, dir)
 }
 
 /// Spawns the 60×60 static ground plane with its top face at y = 0.
-fn spawn_ground(app: &mut App) {
+fn spawn_ground(game: &mut Game) {
     let tuning = Tuning::default();
-    let world = app.world_mut();
-    let ground = physics::spawn_static_cuboid(
-        world,
+    let ground = game.physics.spawn_static_cuboid(
         GROUND_HALF_EXTENTS,
         tuning.ground_friction,
         tuning.ground_restitution,
     );
-    physics::set_body_position(world, ground, Vec3::new(0.0, -GROUND_HALF_EXTENTS.y, 0.0));
+    game.physics
+        .set_body_position(ground, Vec3::new(0.0, -GROUND_HALF_EXTENTS.y, 0.0));
 }
 
-fn set_input(app: &mut App, throttle: f32, steer: f32) {
-    let mut input = app.world_mut().resource_mut::<VehicleInput>();
-    input.throttle = throttle;
-    input.steer = steer;
+fn set_input(game: &mut Game, throttle: f32, steer: f32) {
+    game.input = VehicleInput { throttle, steer };
 }
 
-fn run(app: &mut App, updates: usize) {
+/// Runs the ordered fixed step through the style dispatcher: controller first, then the physics
+/// step.
+fn step_frame(game: &mut Game, style: ControllerStyle) {
+    assert_eq!(
+        game.controller_style, style,
+        "the headless game was built with the requested controller style"
+    );
+    controller::drive(game);
+    game.physics.step(DT);
+}
+
+fn run(game: &mut Game, style: ControllerStyle, updates: usize) {
     for _ in 0..updates {
-        app.update();
+        step_frame(game, style);
     }
 }
 
-fn body_entity(app: &mut App) -> Entity {
-    app.world_mut()
-        .query_filtered::<Entity, With<VehicleBody>>()
-        .iter(app.world())
-        .next()
-        .expect("a vehicle body exists")
+fn translation(game: &Game) -> Vec3 {
+    game.physics.body_transform(game.body).translation
 }
 
-fn translation(app: &App, entity: Entity) -> Vec3 {
-    app.world()
-        .get::<Transform>(entity)
-        .expect("entity has a Transform")
-        .translation
+/// Runs the ordered fixed tick through `Game`'s style dispatcher.
+fn run_fixed(game: &mut Game, ticks: usize) {
+    for _ in 0..ticks {
+        let _ = starter_kit_racing::game::fixed_tick(game);
+    }
 }
 
-fn state(app: &App, entity: Entity) -> VehicleState {
-    *app.world()
-        .get::<VehicleState>(entity)
-        .expect("entity has VehicleState")
+/// Places the current vehicle body at `position`, unrotated and at rest, with default state.
+fn place_vehicle(game: &mut Game, position: Vec3) {
+    game.physics.set_body_position(game.body, position);
+    game.physics.set_body_rotation(game.body, Quat::IDENTITY);
+    game.physics.write_linear_velocity(game.body, Vec3::ZERO);
+    game.physics.write_angular_velocity(game.body, Vec3::ZERO);
+    game.vehicle_state = VehicleState::default();
+}
+
+fn assert_model_basis_is_valid(rotation: Quat, what: &str) {
+    let axes = [rotation * Vec3::X, rotation * Vec3::Y, rotation * Vec3::Z];
+    for axis in axes {
+        assert!(
+            axis.is_finite() && (axis.length() - 1.0).abs() < TOL,
+            "{what}: model basis axis {axis} is unit"
+        );
+    }
+    assert!(
+        axes[0].dot(axes[1]).abs() < TOL
+            && axes[1].dot(axes[2]).abs() < TOL
+            && axes[2].dot(axes[0]).abs() < TOL,
+        "{what}: model basis is orthonormal"
+    );
 }
 
 fn assert_state_finite(s: &VehicleState, what: &str) {
@@ -180,164 +197,85 @@ fn body_config_selects_the_body_shape_per_style() {
 }
 
 #[test]
-fn spawn_vehicle_body_attaches_the_shared_contract_components() {
-    let mut app = headless_app(ControllerStyle::Suspension);
+fn spawn_vehicle_body_attaches_the_shared_contract_state() {
+    let (mut game, _dir) = headless_game(ControllerStyle::Arcade);
     let position = Vec3::new(3.5, 0.5, 5.0);
-    let body =
-        controller::spawn_vehicle_body(app.world_mut(), ControllerStyle::Suspension, position);
+    let body = controller::spawn_vehicle_body(&mut game, ControllerStyle::Suspension, position);
 
-    let spawned_at = translation(&app, body);
-    let world = app.world();
-    assert!(world.get::<Vehicle>(body).is_some(), "Vehicle marker");
-    assert!(
-        world.get::<VehicleBody>(body).is_some(),
-        "VehicleBody marker"
+    let spawned_at = game.physics.body_transform(body).translation;
+    assert_eq!(game.body, body, "game tracks the spawned body handle");
+    assert_eq!(
+        game.controller_style,
+        ControllerStyle::Suspension,
+        "controller style recorded"
     );
-    assert!(
-        world.get::<GroundRay>(body).is_some(),
-        "GroundRay component"
+    let tuning = Tuning::default();
+    assert_eq!(
+        game.ground_ray.origin, tuning.ground_ray_origin,
+        "ground ray origin"
     );
-    assert!(
-        world.get::<VehicleState>(body).is_some(),
-        "VehicleState component"
-    );
-    assert!(
-        world.get::<VehicleVisualTransform>(body).is_some(),
-        "VehicleVisualTransform component"
+    assert_eq!(game.ground_ray.dir, Vec3::NEG_Y, "ground ray direction");
+    assert_eq!(
+        game.ground_ray.max, tuning.ground_ray_length,
+        "ground ray length"
     );
     assert_eq!(
-        world.get::<ActiveController>(body),
-        Some(&ActiveController(ControllerStyle::Suspension)),
-        "style marker"
+        game.vehicle_state,
+        VehicleState::default(),
+        "fresh VehicleState"
     );
     assert_eq!(spawned_at, position, "spawn position");
 }
 
 #[test]
-fn style_switch_rebuilds_the_body_in_place_and_keeps_the_mesh() {
-    let mut app = headless_app(ControllerStyle::Arcade);
-    spawn_ground(&mut app);
+fn arcade_drive_reads_the_ground_probe_and_updates_state_and_angular_velocity() {
+    let (mut game, _dir) = headless_game(ControllerStyle::Arcade);
+    spawn_ground(&mut game);
+    let t = Tuning::default();
+    game.physics
+        .set_body_position(game.body, Vec3::new(0.0, 0.5, 0.0));
+    // Scene queries observe freshly spawned geometry after one fixed step.
+    game.physics.step(DT);
+    set_input(&mut game, 1.0, 0.0);
 
-    let spawn = Vec3::new(3.5, 0.5, 5.0);
-    let body = controller::spawn_vehicle_body(app.world_mut(), ControllerStyle::Arcade, spawn);
-    let mesh: Handle<Mesh> = app
-        .world_mut()
-        .resource_mut::<Assets<Mesh>>()
-        .add(Sphere::new(0.5));
-    let material: Handle<StandardMaterial> = app
-        .world_mut()
-        .resource_mut::<Assets<StandardMaterial>>()
-        .add(StandardMaterial::default());
-    app.world_mut()
-        .entity_mut(body)
-        .insert((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone())));
+    // Landing edge: grounded becomes true while the previous state was airborne, clearing the
+    // throttle for that step and resetting the body child offset.
+    step_frame(&mut game, ControllerStyle::Arcade);
+    let landed = game.vehicle_state;
+    assert!(landed.grounded, "ground ray hits the plane");
+    assert_eq!(landed.speed, 0.0, "landing edge clears the throttle");
+    assert_eq!(
+        landed.body_offset, t.landing_body_offset,
+        "landing edge resets the body child offset"
+    );
+    assert!(landed.up.y > 0.99, "up stays aligned with the plane normal");
 
-    // Let the arcade sphere settle on the ground at the Godot height (radius 0.5).
-    set_input(&mut app, 0.0, 0.0);
-    run(&mut app, 120);
-    let arcade_entity = body_entity(&mut app);
-    let before = translation(&app, arcade_entity);
-    // Rest height is solver-dependent: the contact solver leaves ~1e-4 of penetration slop
-    // (rapier rests at 0.499897, avian at 0.5), so this seat check uses the parity suite's
-    // looser solver tolerance rather than the 1e-4 golden gate.
+    // Grounded now: throttle accelerates the plan speed and adds drive torque.
+    step_frame(&mut game, ControllerStyle::Arcade);
+    let driving = game.vehicle_state;
+    assert!(driving.grounded, "still grounded while driving");
+    assert_close(driving.speed, 0.1, "speed_step(0, 1, 1/60)");
+    assert!(driving.acceleration > 0.0, "acceleration readout smoothed");
+    assert_close(driving.steer, 0.0, "no steer input keeps yaw rate zero");
+    let angular = game.physics.read_velocity(game.body).angular;
     assert!(
-        (before.y - 0.5).abs() < 1e-3,
-        "arcade sphere rests at its radius: {}",
-        before.y
+        angular.x > 0.0,
+        "drive torque adds angular velocity about the model right axis, got {angular:?}"
     );
-    // Runtime switch: no restart, no new spawn call from the caller. The rebuild spans two fixed
-    // steps (despawn, then spawn after the old collider is gone from the engine's world).
-    app.insert_resource(ControllerStyle::Suspension);
-    run(&mut app, 2);
-    let switched = body_entity(&mut app);
-    assert_ne!(
-        switched, arcade_entity,
-        "the body entity is rebuilt for the new shape"
-    );
-    assert_eq!(
-        app.world().get::<ActiveController>(switched),
-        Some(&ActiveController(ControllerStyle::Suspension)),
-        "the new body carries the suspension style marker"
-    );
-    let after = translation(&app, switched);
-    assert_close(after.x, before.x, "switch keeps x");
-    assert_close(after.z, before.z, "switch keeps z");
-    assert!(
-        (after.y - before.y).abs() < 0.05,
-        "switch keeps the height (one gravity step): before {before}, after {after}"
-    );
-    assert_eq!(
-        app.world().get::<Mesh3d>(switched).map(|m| m.0.id()),
-        Some(mesh.id()),
-        "the placeholder mesh handle follows the rebuilt body"
-    );
-    assert_eq!(
-        app.world()
-            .get::<MeshMaterial3d<StandardMaterial>>(switched)
-            .map(|m| m.0.id()),
-        Some(material.id()),
-        "the placeholder material handle follows the rebuilt body"
-    );
-    assert!(
-        app.world().get_entity(arcade_entity).is_err(),
-        "the old body entity is despawned"
-    );
-
-    // And back: switching to Arcade rebuilds the sphere body again.
-    app.insert_resource(ControllerStyle::Arcade);
-    run(&mut app, 2);
-    let back = body_entity(&mut app);
-    assert_ne!(back, switched, "switching back rebuilds the body");
-    assert_eq!(
-        app.world().get::<ActiveController>(back),
-        Some(&ActiveController(ControllerStyle::Arcade)),
-        "arcade marker restored"
-    );
-    let back_position = translation(&app, back);
-    assert_close(back_position.x, before.x, "return switch keeps x");
-    assert_close(back_position.z, before.z, "return switch keeps z");
-}
-
-#[test]
-fn style_switch_does_nothing_while_the_style_is_unchanged() {
-    let mut app = headless_app(ControllerStyle::Arcade);
-    spawn_ground(&mut app);
-    let body = controller::spawn_vehicle_body(
-        app.world_mut(),
-        ControllerStyle::Arcade,
-        Vec3::new(0.0, 8.0, 0.0),
-    );
-    run(&mut app, 30);
-    assert_eq!(
-        body_entity(&mut app),
-        body,
-        "the body survives unchanged steps"
-    );
-    let before = translation(&app, body);
-    run(&mut app, 30);
-    assert_eq!(body_entity(&mut app), body, "still the same entity");
-    assert!(
-        translation(&app, body).y < before.y,
-        "it falls under gravity"
-    );
-    let _ = state(&app, body);
 }
 
 // --- T3: suspension controller (S1, S2, S4, S5, S6, S7) ----------------------------------------
 
 #[test]
 fn suspension_rests_at_the_expected_ride_height_without_sinking_or_oscillating() {
-    let mut app = headless_app(ControllerStyle::Suspension);
-    spawn_ground(&mut app);
+    let (mut game, _dir) = headless_game(ControllerStyle::Suspension);
+    spawn_ground(&mut game);
     let t = Tuning::default();
     // The real spawn height: 0.5 m above the ground (track::VEHICLE_SPAWN). A hard drop from
     // much higher exceeds the 0.15 m travel and bottoms the chassis out on its collider.
-    let body = controller::spawn_vehicle_body(
-        app.world_mut(),
-        ControllerStyle::Suspension,
-        Vec3::new(0.0, 0.5, 0.0),
-    );
-    set_input(&mut app, 0.0, 0.0);
+    game.physics
+        .set_body_position(game.body, Vec3::new(0.0, 0.5, 0.0));
+    set_input(&mut game, 0.0, 0.0);
 
     let expected_ride = t.chassis_center_y
         - (t.body_mass * t.gravity * t.body_gravity_scale) / (4.0 * t.suspension_stiffness);
@@ -347,16 +285,16 @@ fn suspension_rests_at_the_expected_ride_height_without_sinking_or_oscillating()
     let mut min_y = f32::INFINITY;
     let mut last_heights = Vec::with_capacity(60);
     for step in 0..240 {
-        app.update();
-        let y = translation(&app, body).y;
+        step_frame(&mut game, ControllerStyle::Suspension);
+        let y = translation(&game).y;
         min_y = min_y.min(y);
         if step >= 180 {
             last_heights.push(y);
         }
     }
 
-    let final_y = translation(&app, body).y;
-    let s = state(&app, body);
+    let final_y = translation(&game).y;
+    let s = game.vehicle_state;
     assert!(
         (final_y - expected_ride).abs() < 0.01,
         "final y {final_y} settles at expected ride height {expected_ride}"
@@ -381,24 +319,21 @@ fn suspension_rests_at_the_expected_ride_height_without_sinking_or_oscillating()
 
 #[test]
 fn suspension_drives_forward_and_reports_the_plan_speed_contract() {
-    let mut app = headless_app(ControllerStyle::Suspension);
-    spawn_ground(&mut app);
+    let (mut game, _dir) = headless_game(ControllerStyle::Suspension);
+    spawn_ground(&mut game);
     let t = Tuning::default();
-    let body = controller::spawn_vehicle_body(
-        app.world_mut(),
-        ControllerStyle::Suspension,
-        Vec3::new(0.0, 0.5, 0.0),
-    );
-    set_input(&mut app, 0.0, 0.0);
-    run(&mut app, 120);
-    assert!(state(&app, body).grounded, "settled before driving");
+    game.physics
+        .set_body_position(game.body, Vec3::new(0.0, 0.5, 0.0));
+    set_input(&mut game, 0.0, 0.0);
+    run(&mut game, ControllerStyle::Suspension, 120);
+    assert!(game.vehicle_state.grounded, "settled before driving");
 
-    set_input(&mut app, 0.6, 0.0);
-    run(&mut app, 119);
-    let v_before_last = physics::read_velocity(app.world(), body).linear;
-    app.update();
-    let v = physics::read_velocity(app.world(), body).linear;
-    let s = state(&app, body);
+    set_input(&mut game, 0.6, 0.0);
+    run(&mut game, ControllerStyle::Suspension, 119);
+    let v_before_last = game.physics.read_velocity(game.body).linear;
+    step_frame(&mut game, ControllerStyle::Suspension);
+    let v = game.physics.read_velocity(game.body).linear;
+    let s = game.vehicle_state;
 
     assert!(
         v.dot(Vec3::Z) > 3.0,
@@ -419,27 +354,19 @@ fn suspension_drives_forward_and_reports_the_plan_speed_contract() {
 
 #[test]
 fn suspension_steers_with_the_input_direction() {
-    let mut app = headless_app(ControllerStyle::Suspension);
-    spawn_ground(&mut app);
-    let body = controller::spawn_vehicle_body(
-        app.world_mut(),
-        ControllerStyle::Suspension,
-        Vec3::new(0.0, 0.5, 0.0),
-    );
-    set_input(&mut app, 0.0, 0.0);
-    run(&mut app, 120);
-    let heading_before = state(&app, body).heading;
+    let (mut game, _dir) = headless_game(ControllerStyle::Suspension);
+    spawn_ground(&mut game);
+    game.physics
+        .set_body_position(game.body, Vec3::new(0.0, 0.5, 0.0));
+    set_input(&mut game, 0.0, 0.0);
+    run(&mut game, ControllerStyle::Suspension, 120);
+    let heading_before = game.vehicle_state.heading;
 
-    set_input(&mut app, 0.6, 1.0);
-    run(&mut app, 60);
+    set_input(&mut game, 0.6, 1.0);
+    run(&mut game, ControllerStyle::Suspension, 60);
 
-    let s = state(&app, body);
-    let body_up = app
-        .world()
-        .get::<Transform>(body)
-        .expect("body has a Transform")
-        .rotation
-        * Vec3::Y;
+    let s = game.vehicle_state;
+    let body_up = game.physics.body_transform(game.body).rotation * Vec3::Y;
     assert!(
         s.steer < 0.0,
         "positive steer input gives negative yaw rate"
@@ -458,42 +385,36 @@ fn suspension_steers_with_the_input_direction() {
 
 #[test]
 fn suspension_corners_without_tipping_at_moderate_speed() {
-    let mut app = headless_app(ControllerStyle::Suspension);
-    spawn_ground(&mut app);
-    let body = controller::spawn_vehicle_body(
-        app.world_mut(),
-        ControllerStyle::Suspension,
-        Vec3::new(0.0, 0.5, 0.0),
-    );
+    let (mut game, _dir) = headless_game(ControllerStyle::Suspension);
+    spawn_ground(&mut game);
+    game.physics
+        .set_body_position(game.body, Vec3::new(0.0, 0.5, 0.0));
 
     let mut min_up_y = f32::INFINITY;
     let mut min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
-    let sample = |app: &mut App, min_up_y: &mut f32, min_y: &mut f32, max_y: &mut f32| {
-        let transform = *app
-            .world()
-            .get::<Transform>(body)
-            .expect("body has a Transform");
+    let sample = |game: &Game, min_up_y: &mut f32, min_y: &mut f32, max_y: &mut f32| {
+        let transform = game.physics.body_transform(game.body);
         let up_y = (transform.rotation * Vec3::Y).y;
         *min_up_y = min_up_y.min(up_y);
         *min_y = min_y.min(transform.translation.y);
         *max_y = max_y.max(transform.translation.y);
     };
 
-    set_input(&mut app, 0.8, 0.0);
+    set_input(&mut game, 0.8, 0.0);
     for _ in 0..180 {
-        app.update();
-        sample(&mut app, &mut min_up_y, &mut min_y, &mut max_y);
+        step_frame(&mut game, ControllerStyle::Suspension);
+        sample(&game, &mut min_up_y, &mut min_y, &mut max_y);
     }
-    let heading_start = state(&app, body).heading;
+    let heading_start = game.vehicle_state.heading;
 
-    set_input(&mut app, 0.8, 1.0);
+    set_input(&mut game, 0.8, 1.0);
     for _ in 0..150 {
-        app.update();
-        sample(&mut app, &mut min_up_y, &mut min_y, &mut max_y);
+        step_frame(&mut game, ControllerStyle::Suspension);
+        sample(&game, &mut min_up_y, &mut min_y, &mut max_y);
     }
 
-    let s = state(&app, body);
+    let s = game.vehicle_state;
     assert!(
         min_up_y > 0.95,
         "chassis never tips over: min up.y {min_up_y}"
@@ -512,31 +433,28 @@ fn suspension_corners_without_tipping_at_moderate_speed() {
 
 #[test]
 fn suspension_brakes_to_a_stop_and_reverses_at_low_speed() {
-    let mut app = headless_app(ControllerStyle::Suspension);
-    spawn_ground(&mut app);
-    let body = controller::spawn_vehicle_body(
-        app.world_mut(),
-        ControllerStyle::Suspension,
-        Vec3::new(0.0, 0.5, 0.0),
-    );
+    let (mut game, _dir) = headless_game(ControllerStyle::Suspension);
+    spawn_ground(&mut game);
+    game.physics
+        .set_body_position(game.body, Vec3::new(0.0, 0.5, 0.0));
     let t = Tuning::default();
-    set_input(&mut app, 0.0, 0.0);
-    run(&mut app, 120);
+    set_input(&mut game, 0.0, 0.0);
+    run(&mut game, ControllerStyle::Suspension, 120);
 
-    set_input(&mut app, 1.0, 0.0);
-    run(&mut app, 180);
-    let forward_before = physics::read_velocity(app.world(), body).linear.z;
+    set_input(&mut game, 1.0, 0.0);
+    run(&mut game, ControllerStyle::Suspension, 180);
+    let forward_before = game.physics.read_velocity(game.body).linear.z;
     assert!(
         forward_before > 1.0,
         "moving forward before braking: {forward_before} m/s"
     );
 
-    set_input(&mut app, -1.0, 0.0);
+    set_input(&mut game, -1.0, 0.0);
     let mut stopped = false;
     let mut reversed = false;
     for _ in 0..120 {
-        app.update();
-        let forward = physics::read_velocity(app.world(), body).linear.z;
+        step_frame(&mut game, ControllerStyle::Suspension);
+        let forward = game.physics.read_velocity(game.body).linear.z;
         if forward.abs() < t.reverse_speed_threshold {
             stopped = true;
         }
@@ -553,17 +471,143 @@ fn suspension_brakes_to_a_stop_and_reverses_at_low_speed() {
     assert!(reversed, "reverses at low speed after stopping");
 }
 
+// --- R5: runtime controller-style switch and shared presentation contract -----------------------
+
+#[test]
+fn style_switch_rebuilds_the_body_in_place_and_keeps_the_mesh() {
+    let (mut game, _dir) = headless_game(ControllerStyle::Arcade);
+    spawn_ground(&mut game);
+    game.physics.step(DT);
+    place_vehicle(&mut game, Vec3::new(3.5, 0.5, 5.0));
+
+    // Let the arcade sphere settle on the ground at the Godot height (radius 0.5).
+    set_input(&mut game, 0.0, 0.0);
+    run_fixed(&mut game, 120);
+    let arcade_body = game.body;
+    let before = translation(&game);
+    // Rest height is solver-dependent: rapier leaves ~1e-4 of penetration slop, so this seat
+    // check uses the parity suite's looser solver tolerance.
+    assert!(
+        (before.y - 0.5).abs() < 1e-3,
+        "arcade sphere rests at its radius: {}",
+        before.y
+    );
+
+    // A non-identity orientation pins that the rebuild preserves the body orientation.
+    let orientation = Quat::from_rotation_y(0.3);
+    game.physics.set_body_rotation(arcade_body, orientation);
+    controller::switch_controller_style(&mut game, ControllerStyle::Suspension);
+    let switched = game.body;
+    assert_ne!(
+        switched, arcade_body,
+        "the body is rebuilt for the new shape"
+    );
+    assert_eq!(
+        game.controller_style,
+        ControllerStyle::Suspension,
+        "the style switches to suspension"
+    );
+    assert_eq!(
+        game.physics.body_transform(arcade_body),
+        Transform::IDENTITY,
+        "the retired arcade body is removed from the physics world"
+    );
+    let switched_transform = game.physics.body_transform(switched);
+    let after = switched_transform.translation;
+    assert_close(after.x, before.x, "switch keeps x");
+    assert_close(after.z, before.z, "switch keeps z");
+    assert!(
+        (after.y - before.y).abs() < 0.05,
+        "switch keeps the height (one gravity step): before {before}, after {after}"
+    );
+    assert_close(
+        switched_transform.rotation.y,
+        orientation.y,
+        "switch keeps the orientation yaw",
+    );
+
+    // Macroquad keeps the vehicle model in the shared `gfx` asset library, not on the physics
+    // body handle, so "keeps the mesh" means the rebuilt body still drives the model pose: the
+    // render transform stays finite and orthonormal for the new style offset.
+    run_fixed(&mut game, 1);
+    let body_transform = game.physics.body_transform(game.body);
+    let model = model_transform_for(
+        body_transform,
+        &game.vehicle_state,
+        game.controller_style,
+        &game.tuning,
+    );
+    assert!(
+        model.translation.is_finite(),
+        "rebuilt body still produces a finite model translation"
+    );
+    assert_model_basis_is_valid(model.rotation, "switched model");
+    assert_eq!(model.scale, Vec3::ONE, "model pose scale stays ONE");
+    let rendered = game.render_transform(1.0);
+    assert_close(
+        rendered.translation.y,
+        model.translation.y,
+        "render pose follows the switched body and style offset",
+    );
+
+    // And back: switching to Arcade rebuilds the sphere body again.
+    controller::switch_controller_style(&mut game, ControllerStyle::Arcade);
+    let back = game.body;
+    assert_ne!(back, switched, "switching back rebuilds the body");
+    assert_eq!(
+        game.controller_style,
+        ControllerStyle::Arcade,
+        "arcade style restored"
+    );
+    assert_eq!(
+        game.physics.body_transform(switched),
+        Transform::IDENTITY,
+        "the retired suspension body is removed from the physics world"
+    );
+    let back_position = translation(&game);
+    assert_close(back_position.x, before.x, "return switch keeps x");
+    assert_close(back_position.z, before.z, "return switch keeps z");
+}
+
+#[test]
+fn style_switch_does_nothing_while_the_style_is_unchanged() {
+    let (mut game, _dir) = headless_game(ControllerStyle::Arcade);
+    spawn_ground(&mut game);
+    game.physics.step(DT);
+    place_vehicle(&mut game, Vec3::new(0.0, 8.0, 0.0));
+    let body = game.body;
+    run_fixed(&mut game, 30);
+    assert_eq!(game.body, body, "the body survives unchanged steps");
+    let before = translation(&game);
+
+    controller::switch_controller_style(&mut game, ControllerStyle::Arcade);
+    assert_eq!(game.body, body, "same-style switch keeps the body handle");
+    assert_eq!(
+        game.controller_style,
+        ControllerStyle::Arcade,
+        "same-style switch keeps the style"
+    );
+    run_fixed(&mut game, 30);
+    assert_eq!(game.body, body, "still the same body handle");
+    assert!(
+        translation(&game).y < before.y,
+        "it falls under gravity after the no-op switch"
+    );
+    assert_state_finite(&game.vehicle_state, "arcade falling");
+}
+
 #[test]
 fn both_styles_produce_vehicle_state_the_presentation_consumes_unchanged() {
     let t = Tuning::default();
     for style in [ControllerStyle::Arcade, ControllerStyle::Suspension] {
-        let mut app = headless_app(style);
-        spawn_ground(&mut app);
-        let body = controller::spawn_vehicle_body(app.world_mut(), style, Vec3::new(0.0, 0.5, 0.0));
-        set_input(&mut app, 0.5, 0.0);
-        run(&mut app, 60);
+        let (mut game, _dir) = headless_game(style);
+        spawn_ground(&mut game);
+        game.physics.step(DT);
+        place_vehicle(&mut game, Vec3::new(0.0, 0.5, 0.0));
+        set_input(&mut game, 0.5, 0.0);
+        run_fixed(&mut game, 60);
 
-        let s = state(&app, body);
+        let s = game.vehicle_state;
         assert_state_finite(&s, &format!("{style:?}"));
         assert!(
             (0.0..=1.0).contains(&s.speed),
@@ -573,11 +617,8 @@ fn both_styles_produce_vehicle_state_the_presentation_consumes_unchanged() {
         assert!(s.grounded, "{style:?} grounded");
         assert_close(s.up.length(), 1.0, &format!("{style:?} up unit length"));
 
-        let body_transform = *app
-            .world()
-            .get::<Transform>(body)
-            .expect("body has a Transform");
-        let model = starter_kit_racing::vehicle::visuals::model_transform(body_transform, &s, &t);
+        let body_transform = game.physics.body_transform(game.body);
+        let model = model_transform_for(body_transform, &s, style, &t);
         assert!(
             model.translation.is_finite(),
             "{style:?} model translation {} finite",
@@ -587,18 +628,12 @@ fn both_styles_produce_vehicle_state_the_presentation_consumes_unchanged() {
             model.rotation.is_finite(),
             "{style:?} model rotation finite"
         );
-        let basis = Mat3::from_quat(model.rotation);
-        for axis in [basis.x_axis, basis.y_axis, basis.z_axis] {
-            assert!(
-                axis.is_finite() && (axis.length() - 1.0).abs() < TOL,
-                "{style:?} model basis axis {axis} is unit"
-            );
-        }
-        assert!(
-            basis.x_axis.dot(basis.y_axis).abs() < TOL
-                && basis.y_axis.dot(basis.z_axis).abs() < TOL
-                && basis.z_axis.dot(basis.x_axis).abs() < TOL,
-            "{style:?} model basis is orthonormal"
+        assert_model_basis_is_valid(model.rotation, &format!("{style:?}"));
+        assert_eq!(model.scale, Vec3::ONE, "{style:?} model scale stays ONE");
+        assert_close(
+            model.translation.y,
+            body_transform.translation.y - model_offset_y_for(style, &t),
+            &format!("{style:?} per-style model offset"),
         );
 
         let distance = starter_kit_racing::camera::speed_distance(s.speed, &t);
@@ -611,46 +646,97 @@ fn both_styles_produce_vehicle_state_the_presentation_consumes_unchanged() {
 
 #[test]
 fn runtime_switch_drives_without_restart() {
-    let mut app = headless_app(ControllerStyle::Arcade);
-    spawn_ground(&mut app);
-    controller::spawn_vehicle_body(
-        app.world_mut(),
-        ControllerStyle::Arcade,
-        Vec3::new(3.5, 0.5, 5.0),
-    );
-    set_input(&mut app, 0.0, 0.0);
-    run(&mut app, 60);
+    let (mut game, _dir) = headless_game(ControllerStyle::Arcade);
+    spawn_ground(&mut game);
+    game.physics.step(DT);
+    place_vehicle(&mut game, Vec3::new(3.5, 0.5, 5.0));
+    set_input(&mut game, 0.0, 0.0);
+    run_fixed(&mut game, 60);
+    let arcade_body = game.body;
 
-    app.insert_resource(ControllerStyle::Suspension);
-    run(&mut app, 240);
-    let body = body_entity(&mut app);
-    let y = translation(&app, body).y;
-    let s = state(&app, body);
+    controller::switch_controller_style(&mut game, ControllerStyle::Suspension);
+    assert_eq!(
+        game.controller_style,
+        ControllerStyle::Suspension,
+        "runtime switch selects suspension"
+    );
+    assert_ne!(game.body, arcade_body, "runtime switch rebuilds the body");
+    assert_eq!(
+        game.physics.body_transform(arcade_body),
+        Transform::IDENTITY,
+        "the retired arcade body is removed from the world"
+    );
+    run_fixed(&mut game, 240);
+    let body = game.body;
+    let y = translation(&game).y;
+    let s = game.vehicle_state;
     assert!(
         (y - 0.3955).abs() < 0.03,
         "suspension ride height after switch: {y}"
     );
     assert!(s.grounded, "suspension grounded after switch");
 
-    set_input(&mut app, 0.6, 0.0);
-    run(&mut app, 120);
-    let forward = physics::read_velocity(app.world(), body).linear.z;
+    set_input(&mut game, 0.6, 0.0);
+    run_fixed(&mut game, 120);
+    let forward = game.physics.read_velocity(body).linear.z;
     assert!(forward > 3.0, "suspension forward speed {forward} m/s");
 
-    app.insert_resource(ControllerStyle::Arcade);
-    run(&mut app, 2);
-    let arcade_body = body_entity(&mut app);
+    controller::switch_controller_style(&mut game, ControllerStyle::Arcade);
+    let arcade_body = game.body;
     assert_eq!(
-        app.world().get::<ActiveController>(arcade_body),
-        Some(&ActiveController(ControllerStyle::Arcade)),
-        "body rebuilt as the arcade sphere"
+        game.controller_style,
+        ControllerStyle::Arcade,
+        "second runtime switch selects arcade"
     );
-    set_input(&mut app, 0.5, 0.0);
-    run(&mut app, 90);
-    let arcade_state = state(&app, arcade_body);
+    assert_ne!(arcade_body, body, "switching back rebuilds the body");
+    assert_eq!(
+        game.physics.body_transform(body),
+        Transform::IDENTITY,
+        "the retired suspension body is removed from the world"
+    );
+    run_fixed(&mut game, 2);
+    set_input(&mut game, 0.5, 0.0);
+    run_fixed(&mut game, 90);
+    let arcade_state = game.vehicle_state;
     assert!(
         arcade_state.speed > 0.1,
         "arcade plan speed {} after switch back",
         arcade_state.speed
+    );
+}
+
+#[test]
+fn fixed_tick_runs_the_suspension_controller_and_captures_the_render_pose() {
+    let (mut game, _dir) = headless_game(ControllerStyle::Suspension);
+    spawn_ground(&mut game);
+    game.physics.step(DT);
+    place_vehicle(&mut game, Vec3::new(0.0, 0.5, 0.0));
+
+    set_input(&mut game, 0.8, 0.0);
+    run_fixed(&mut game, 120);
+    let body = translation(&game);
+    let s = game.vehicle_state;
+
+    assert!(s.grounded, "suspension fixed tick stays grounded");
+    assert!(
+        s.speed > 0.1,
+        "suspension fixed tick drives, speed = {}",
+        s.speed
+    );
+    assert!(
+        body.z > 0.5,
+        "suspension fixed tick drives along +Z, z = {}",
+        body.z
+    );
+    let visual = game.render_transform(1.0);
+    assert_close(
+        visual.translation.y,
+        body.y - game.tuning.suspension_model_offset_y,
+        "render pose captures the suspension model offset",
+    );
+    assert_model_basis_is_valid(visual.rotation, "suspension fixed tick");
+    assert!(
+        game.lap_timer.running,
+        "fixed tick keeps the lap timer running"
     );
 }

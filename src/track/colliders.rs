@@ -1,12 +1,10 @@
-//! Cell kind → static collider recipe (plan §3.1, §5 M1) and the spawn driver that places the
+//! Cell kind → static collider recipe (plan §3.1, §4 R3) and the spawn driver that places the
 //! boxes through the physics contract. The numbers and formulas are the JS reference
 //! `buildWallColliders` (`origin/kit-Racing-js/js/Physics.js`), which mirrors the Godot GridMap
 //! cell mesh library colliders.
 
-use bevy::prelude::*;
-
-use crate::physics;
-use crate::track::TrackCollider;
+use crate::math::{Quat, Vec3};
+use crate::physics::{BodyHandle, PhysicsWorld};
 use crate::track::cells::{CELL_RAW, GRID_SCALE, TrackCell, TrackCellKind};
 
 /// Cell half size in raw grid metres (JS `CELL_HALF = CELL_RAW / 2`).
@@ -157,17 +155,16 @@ pub fn track_collider_specs(cells: &[TrackCell]) -> Vec<StaticBoxSpec> {
 }
 
 /// Spawns every static track collider through the physics contract corresponding to each cell
-/// kind, marking them with [`TrackCollider`]; returns the entities in recipe order.
-pub fn spawn_track_colliders(world: &mut World, cells: &[TrackCell]) -> Vec<Entity> {
+/// kind; returns the handles in recipe order.
+pub fn spawn_track_colliders(physics: &mut PhysicsWorld, cells: &[TrackCell]) -> Vec<BodyHandle> {
     let specs = track_collider_specs(cells);
-    let mut entities = Vec::with_capacity(specs.len());
+    let mut handles = Vec::with_capacity(specs.len());
     for spec in specs {
-        let entity =
-            physics::spawn_static_cuboid(world, spec.half_extents, spec.friction, spec.restitution);
-        physics::set_body_position(world, entity, spec.position);
-        physics::set_body_rotation(world, entity, spec.rotation);
-        world.entity_mut(entity).insert(TrackCollider);
-        entities.push(entity);
+        let handle =
+            physics.spawn_static_cuboid(spec.half_extents, spec.friction, spec.restitution);
+        physics.set_body_position(handle, spec.position);
+        physics.set_body_rotation(handle, spec.rotation);
+        handles.push(handle);
     }
-    entities
+    handles
 }

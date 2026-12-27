@@ -1,27 +1,58 @@
-//! Input mapping tests for plan milestone M8 (S1, S3, S7).
+//! Input mapping tests for plan milestone M8 (S1, S3, S7), ported to the R2 pure samplers.
 //!
-//! Covers the action-reachability table (throttle, brake/reverse and both steering directions
-//! from keyboard, gamepad and touch), the JS `Controls.js` thresholds, the touch joystick state
-//! machine and 45-degree world-space rotation, and `Vehicle.js` touch auto-gas.
+//! Covers the action-reachability table (throttle, brake/reverse, both steering directions and
+//! the style switch from keyboard, gamepad and touch, plus touch auto-gas and automatic respawn),
+//! the JS `Controls.js` thresholds, the `gilrs` gamepad mapping table and fold, the touch pointer
+//! state machine and 45-degree world-space rotation, `Vehicle.js` touch auto-gas and the lap
+//! timer's touch-as-input rule.
 
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
-use std::time::Duration;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-use bevy::input::touch::{TouchPhase, touch_screen_input_system};
-use bevy::prelude::*;
-use bevy::time::TimeUpdateStrategy;
-
+use gilrs::{Axis, Button};
+use starter_kit_racing::config::Tuning;
+use starter_kit_racing::game::Game;
 use starter_kit_racing::game::lap_timer::{LapTimer, update_lap_timer};
 use starter_kit_racing::input::{
-    DEADZONE, GAMEPAD_STICK_THRESHOLD, GAMEPAD_TRIGGER_THRESHOLD, TOUCH_DEADZONE,
-    TOUCH_STEER_RANGE, TouchStick, gamepad_input, keyboard_input, sample_gamepad, sample_keyboard,
-    update_touch_stick,
+    DEADZONE, GAMEPAD_STICK_THRESHOLD, GAMEPAD_TRIGGER_THRESHOLD, GamepadControl, GamepadInput,
+    GamepadPad, Key, TOUCH_DEADZONE, TOUCH_STEER_RANGE, TouchPhase, TouchPoint, TouchStick,
+    fold_gamepad, gamepad_input, gilrs_axis_control, gilrs_button_control, keyboard_input,
+    keyboard_style_switch, style_switch_edge, touch_style_switch, update_touch_stick,
 };
+use starter_kit_racing::math::{Vec2, Vec3};
 use starter_kit_racing::track::cells::TRACK_CELLS;
-use starter_kit_racing::vehicle::touch::{apply_touch_auto_gas, touch_control};
-use starter_kit_racing::vehicle::{VehicleBody, VehicleInput, VehicleState};
+use starter_kit_racing::vehicle::touch::{apply_touch_auto_gas, touch_auto_gas, touch_control};
+use starter_kit_racing::vehicle::{VehicleInput, VehicleState};
 
 const TOLERANCE: f32 = 1e-4;
+
+/// Unique temporary directory removed when the test ends (only files this test created).
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "starter_kit_racing_input_{}_{label}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("the unique temp directory is created");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
 
 fn assert_close(actual: f32, expected: f32, what: &str) {
     assert!(
@@ -44,12 +75,8 @@ fn assert_input_close(actual: VehicleInput, expected: VehicleInput, what: &str) 
     assert_close(actual.steer, expected.steer, &format!("{what}.steer"));
 }
 
-fn keyboard(keys: &[KeyCode]) -> VehicleInput {
-    let mut input = ButtonInput::<KeyCode>::default();
-    for key in keys {
-        input.press(*key);
-    }
-    keyboard_input(&input)
+fn keyboard(keys: &[Key]) -> VehicleInput {
+    keyboard_input(|key| keys.contains(&key))
 }
 
 fn stick_with_drag(drag: Vec2) -> TouchStick {
@@ -69,53 +96,24 @@ fn touch_with_drag(drag: Vec2) -> VehicleInput {
     touch_control(Vec3::new(0.0, 0.0, 1.0), touch_world_dir(drag))
 }
 
-fn gamepad_with(stick_x: f32, right_trigger: f32, left_trigger: f32) -> Gamepad {
-    let mut pad = Gamepad::default();
-    let _ = pad.analog_mut().set(GamepadAxis::LeftStickX, stick_x);
-    let _ = pad
-        .analog_mut()
-        .set(GamepadButton::RightTrigger2, right_trigger);
-    let _ = pad
-        .analog_mut()
-        .set(GamepadButton::LeftTrigger2, left_trigger);
-    pad
-}
-
-fn send_touch(app: &mut App, window: Entity, id: u64, phase: TouchPhase, position: Vec2) {
-    let _ = app.world_mut().write_message(TouchInput {
-        phase,
-        position,
-        window,
-        force: None,
-        id,
-    });
-}
-
 fn run_touch_auto_gas(
     initial: VehicleInput,
     stick: TouchStick,
     heading: Option<f32>,
 ) -> VehicleInput {
-    let mut app = App::new();
-    app.add_plugins(MinimalPlugins);
-    app.insert_resource(initial);
-    app.insert_resource(stick);
-    app.add_systems(Update, apply_touch_auto_gas);
-    if let Some(heading) = heading {
-        app.world_mut().spawn(VehicleState {
-            heading,
-            ..default()
-        });
-    }
-    app.finish();
-    app.update();
-    *app.world().resource::<VehicleInput>()
+    let mut input = initial;
+    let state = heading.map(|heading| VehicleState {
+        heading,
+        ..VehicleState::default()
+    });
+    touch_auto_gas(&mut input, &stick, state.as_ref());
+    input
 }
 
 #[test]
 fn every_action_is_reachable_from_keyboard_gamepad_and_touch() {
     // Keyboard: WASD and arrow equivalents reach all four actions.
-    for key in [KeyCode::KeyW, KeyCode::ArrowUp] {
+    for key in [Key::W, Key::ArrowUp] {
         let input = keyboard(&[key]);
         assert_eq!(
             input,
@@ -126,7 +124,7 @@ fn every_action_is_reachable_from_keyboard_gamepad_and_touch() {
             "{key:?} reaches throttle forward"
         );
     }
-    for key in [KeyCode::KeyS, KeyCode::ArrowDown] {
+    for key in [Key::S, Key::ArrowDown] {
         let input = keyboard(&[key]);
         assert_eq!(
             input,
@@ -137,7 +135,7 @@ fn every_action_is_reachable_from_keyboard_gamepad_and_touch() {
             "{key:?} reaches brake/reverse"
         );
     }
-    for key in [KeyCode::KeyA, KeyCode::ArrowLeft] {
+    for key in [Key::A, Key::ArrowLeft] {
         let input = keyboard(&[key]);
         assert_eq!(
             input,
@@ -148,7 +146,7 @@ fn every_action_is_reachable_from_keyboard_gamepad_and_touch() {
             "{key:?} reaches steer left"
         );
     }
-    for key in [KeyCode::KeyD, KeyCode::ArrowRight] {
+    for key in [Key::D, Key::ArrowRight] {
         let input = keyboard(&[key]);
         assert_eq!(
             input,
@@ -160,7 +158,7 @@ fn every_action_is_reachable_from_keyboard_gamepad_and_touch() {
         );
     }
 
-    // Gamepad: JS axes[0] stick and buttons[7]/[6] (Bevy RightTrigger2/LeftTrigger2).
+    // Gamepad: JS axes[0] stick and buttons[7]/[6].
     assert_eq!(
         gamepad_input(0.0, 1.0, 0.0),
         VehicleInput {
@@ -238,6 +236,65 @@ fn every_action_is_reachable_from_keyboard_gamepad_and_touch() {
         },
         "touch right reaches steer right with auto-gas",
     );
+
+    // Style switch: keyboard Tab, gamepad Start and a second touch finger.
+    assert!(
+        keyboard_style_switch(|key| key == Key::Tab),
+        "keyboard Tab reaches the style switch"
+    );
+    let mut pad = GamepadPad::default();
+    assert!(
+        pad.apply_gilrs_button(Button::Start, 1.0),
+        "gamepad Start maps to the style switch"
+    );
+    assert!(pad.style_switch, "gamepad Start sets the pad style flag");
+    assert_eq!(
+        gilrs_button_control(Button::Start),
+        Some(GamepadControl::StyleSwitch)
+    );
+    assert!(
+        style_switch_edge(false, pad.style_switch),
+        "gamepad Start is a one-frame rising edge"
+    );
+    assert!(
+        touch_style_switch(&[
+            TouchPoint {
+                id: 1,
+                phase: TouchPhase::Stationary,
+                position: Vec2::new(10.0, 10.0),
+            },
+            TouchPoint {
+                id: 2,
+                phase: TouchPhase::Started,
+                position: Vec2::new(20.0, 20.0),
+            },
+        ]),
+        "a second touch finger reaches the style switch"
+    );
+
+    // Touch auto-gas: the touch stick alone reaches full throttle without keyboard/gamepad.
+    let mut auto_gas = VehicleInput {
+        throttle: -0.5,
+        steer: -0.5,
+    };
+    touch_auto_gas(
+        &mut auto_gas,
+        &stick_with_drag(Vec2::new(-20.0, 20.0)),
+        Some(&VehicleState::default()),
+    );
+    assert_input_close(
+        auto_gas,
+        VehicleInput {
+            throttle: 1.0,
+            steer: 0.0,
+        },
+        "touch auto-gas reaches throttle from touch",
+    );
+
+    // Exhaustive action table for this crate's `VehicleInput`: throttle forward, brake/reverse,
+    // steer left, steer right, style switch and touch auto-gas are all mapped above. `VehicleInput`
+    // has no handbrake field, and respawn is not an input action: `vehicle::respawn` triggers
+    // automatically when the body falls below `tuning.respawn_below_y`.
 }
 
 #[test]
@@ -245,21 +302,21 @@ fn keyboard_input_preserves_axis_combination_and_deadzone() {
     assert_eq!(DEADZONE, 0.5);
     assert_eq!(keyboard(&[]), VehicleInput::default());
     assert_eq!(
-        keyboard(&[KeyCode::KeyW, KeyCode::KeyD]),
+        keyboard(&[Key::W, Key::D]),
         VehicleInput {
             throttle: 1.0,
             steer: 1.0
         }
     );
     assert_eq!(
-        keyboard(&[KeyCode::KeyS, KeyCode::KeyA]),
+        keyboard(&[Key::S, Key::A]),
         VehicleInput {
             throttle: -1.0,
             steer: -1.0
         }
     );
     assert_eq!(
-        keyboard(&[KeyCode::KeyW, KeyCode::ArrowUp]),
+        keyboard(&[Key::W, Key::ArrowUp]),
         VehicleInput {
             throttle: 1.0,
             steer: 0.0
@@ -267,60 +324,44 @@ fn keyboard_input_preserves_axis_combination_and_deadzone() {
         "WASD and arrows in the same direction do not double"
     );
     assert_eq!(
-        keyboard(&[KeyCode::KeyW, KeyCode::KeyS]),
+        keyboard(&[Key::W, Key::S]),
         VehicleInput::default(),
         "opposing keys cancel to zero"
     );
-}
 
-#[test]
-fn sample_keyboard_system_keeps_the_keyboard_mapping_and_deadzone() {
-    let mut app = App::new();
-    app.add_plugins(MinimalPlugins);
-    app.init_resource::<ButtonInput<KeyCode>>();
-    app.insert_resource(VehicleInput {
-        throttle: 0.5,
-        steer: 0.5,
-    });
-    app.add_systems(Update, sample_keyboard);
-    app.finish();
-
-    app.update();
+    // Direct equivalent of the former keyboard-system test: no keys clears the previous input,
+    // and mixed sets map both axes through the same table.
     assert_eq!(
-        *app.world().resource::<VehicleInput>(),
+        keyboard(&[]),
         VehicleInput::default(),
         "no keys clears the previous input"
     );
-
-    {
-        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-        keys.press(KeyCode::KeyD);
-        keys.press(KeyCode::ArrowDown);
-    }
-    app.update();
     assert_eq!(
-        *app.world().resource::<VehicleInput>(),
+        keyboard(&[Key::D, Key::ArrowDown]),
         VehicleInput {
             throttle: -1.0,
             steer: 1.0
         }
     );
-
-    app.world_mut()
-        .resource_mut::<ButtonInput<KeyCode>>()
-        .reset_all();
-    {
-        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-        keys.press(KeyCode::ArrowLeft);
-        keys.press(KeyCode::KeyW);
-    }
-    app.update();
     assert_eq!(
-        *app.world().resource::<VehicleInput>(),
+        keyboard(&[Key::ArrowLeft, Key::W]),
         VehicleInput {
             throttle: 1.0,
             steer: -1.0
         }
+    );
+    assert_eq!(
+        keyboard(&[Key::Tab]),
+        VehicleInput::default(),
+        "Tab toggles the style only and never drives the vehicle"
+    );
+    assert!(
+        keyboard_style_switch(|key| key == Key::Tab),
+        "Tab reaches the style switch"
+    );
+    assert!(
+        !keyboard_style_switch(|key| key == Key::W),
+        "W does not trigger the style switch"
     );
 }
 
@@ -362,125 +403,239 @@ fn gamepad_input_uses_the_controls_js_thresholds_and_raw_values() {
 }
 
 #[test]
-fn sample_gamepad_system_reads_the_lowest_entity_and_overwrites_active_axes_only() {
-    // No gamepad entity: input is left untouched.
-    let mut app = App::new();
-    app.add_plugins(MinimalPlugins);
-    app.insert_resource(VehicleInput {
+fn gilrs_gamepad_mapping_table_feeds_the_pure_fold() {
+    // Axis table: only the left-stick X drives steering (`axes[0]`).
+    assert_eq!(
+        gilrs_axis_control(Axis::LeftStickX),
+        Some(GamepadControl::Steer)
+    );
+    for axis in [
+        Axis::LeftStickY,
+        Axis::LeftZ,
+        Axis::RightStickX,
+        Axis::RightStickY,
+        Axis::RightZ,
+        Axis::DPadX,
+        Axis::DPadY,
+        Axis::Unknown,
+    ] {
+        assert_eq!(gilrs_axis_control(axis), None, "{axis:?} is unmapped");
+    }
+
+    // Button table: `buttons[7]` right trigger, `buttons[6]` left trigger, Start style switch.
+    assert_eq!(
+        gilrs_button_control(Button::RightTrigger2),
+        Some(GamepadControl::RightTrigger)
+    );
+    assert_eq!(
+        gilrs_button_control(Button::LeftTrigger2),
+        Some(GamepadControl::LeftTrigger)
+    );
+    assert_eq!(
+        gilrs_button_control(Button::Start),
+        Some(GamepadControl::StyleSwitch)
+    );
+    for button in [
+        Button::South,
+        Button::East,
+        Button::North,
+        Button::West,
+        Button::C,
+        Button::Z,
+        Button::LeftTrigger,
+        Button::RightTrigger,
+        Button::Select,
+        Button::Mode,
+        Button::LeftThumb,
+        Button::RightThumb,
+        Button::DPadUp,
+        Button::DPadDown,
+        Button::DPadLeft,
+        Button::DPadRight,
+        Button::Unknown,
+    ] {
+        assert_eq!(gilrs_button_control(button), None, "{button:?} is unmapped");
+    }
+
+    // gilrs values -> raw pad -> fold -> VehicleInput.
+    let mut pad = GamepadPad::default();
+    assert!(pad.apply_gilrs_axis(Axis::LeftStickX, 0.75));
+    assert!(!pad.apply_gilrs_axis(Axis::LeftStickY, 0.9));
+    assert!(pad.apply_gilrs_button(Button::RightTrigger2, 1.0));
+    assert!(pad.apply_gilrs_button(Button::LeftTrigger2, 0.25));
+    assert!(pad.apply_gilrs_button(Button::Start, 1.0));
+    assert!(!pad.apply_gilrs_button(Button::South, 1.0));
+    assert_eq!(
+        pad,
+        GamepadPad {
+            stick_x: 0.75,
+            right_trigger: 1.0,
+            left_trigger: 0.25,
+            style_switch: true,
+        }
+    );
+    assert_eq!(
+        fold_gamepad(VehicleInput::default(), &[pad]),
+        VehicleInput {
+            throttle: 0.75,
+            steer: 0.75
+        }
+    );
+
+    // Full reverse left stick + left trigger mapping.
+    let mut pad = GamepadPad::default();
+    assert!(pad.apply_gilrs_axis(Axis::LeftStickX, -1.0));
+    assert!(pad.apply_gilrs_button(Button::LeftTrigger2, 1.0));
+    assert!(pad.apply_gilrs_button(Button::Start, 0.0));
+    assert_eq!(
+        fold_gamepad(VehicleInput::default(), &[pad]),
+        VehicleInput {
+            throttle: -1.0,
+            steer: -1.0
+        }
+    );
+
+    // Start is an edge, not a held repeat.
+    assert!(style_switch_edge(false, true));
+    assert!(!style_switch_edge(true, true));
+    assert!(!style_switch_edge(true, false));
+    assert!(!style_switch_edge(false, false));
+}
+
+#[test]
+fn fold_gamepad_samples_the_lowest_pad_and_overwrites_active_axes_only() {
+    // No gamepad leaves the previous input untouched.
+    let unchanged = VehicleInput {
         throttle: 0.3,
         steer: -0.4,
-    });
-    app.add_systems(Update, sample_gamepad);
-    app.finish();
-    app.update();
+    };
     assert_eq!(
-        *app.world().resource::<VehicleInput>(),
-        VehicleInput {
-            throttle: 0.3,
-            steer: -0.4
-        },
+        fold_gamepad(unchanged, &[]),
+        unchanged,
         "no gamepad leaves the input unchanged"
     );
 
-    // Two gamepads: the lowest Entity (first non-null pad in JS) is sampled.
-    let mut app = App::new();
-    app.add_plugins(MinimalPlugins);
-    app.insert_resource(VehicleInput {
-        throttle: 0.5,
-        steer: 0.1,
-    });
-    app.add_systems(Update, sample_gamepad);
-    app.finish();
-    let first = app.world_mut().spawn(gamepad_with(0.25, 0.0, 0.0)).id();
-    let second = app.world_mut().spawn(gamepad_with(-0.75, 1.0, 0.0)).id();
-    assert!(
-        first.index_u32() < second.index_u32(),
-        "spawn order gives the first pad the lowest Entity index: first={first}, second={second}"
-    );
-    app.update();
+    // Two pads: the first (lowest id) is sampled; its active stick overwrites steer while its
+    // inactive triggers keep throttle.
+    let first = GamepadPad {
+        stick_x: 0.25,
+        ..GamepadPad::default()
+    };
+    let second = GamepadPad {
+        stick_x: -0.75,
+        right_trigger: 1.0,
+        ..GamepadPad::default()
+    };
     assert_eq!(
-        *app.world().resource::<VehicleInput>(),
+        fold_gamepad(
+            VehicleInput {
+                throttle: 0.5,
+                steer: 0.1,
+            },
+            &[first, second],
+        ),
         VehicleInput {
             throttle: 0.5,
-            steer: 0.25
+            steer: 0.25,
         },
-        "only the lowest Entity gamepad's active stick overwrites steer; its inactive triggers keep throttle"
+        "only the lowest pad's active stick overwrites steer; its inactive triggers keep throttle"
     );
 
-    // One pad: only axes that pass their threshold overwrite the previous input.
-    let mut app = App::new();
-    app.add_plugins(MinimalPlugins);
-    app.insert_resource(VehicleInput {
-        throttle: 0.25,
-        steer: 0.6,
-    });
-    app.add_systems(Update, sample_gamepad);
-    app.finish();
-    let pad = app.world_mut().spawn(gamepad_with(0.0, 1.0, 0.0)).id();
-    app.update();
+    // One pad: only axes that pass their threshold overwrite previous input.
+    let pad = GamepadPad {
+        right_trigger: 1.0,
+        ..GamepadPad::default()
+    };
     assert_eq!(
-        *app.world().resource::<VehicleInput>(),
+        fold_gamepad(
+            VehicleInput {
+                throttle: 0.25,
+                steer: 0.6,
+            },
+            &[pad],
+        ),
         VehicleInput {
             throttle: 1.0,
-            steer: 0.6
+            steer: 0.6,
         },
         "active right trigger overwrites throttle and inactive stick keeps steer"
     );
 
-    {
-        let mut gamepad = app.world_mut().get_mut::<Gamepad>(pad).expect("gamepad");
-        let _ = gamepad.analog_mut().set(GamepadAxis::LeftStickX, -0.4);
-        let _ = gamepad.analog_mut().set(GamepadButton::RightTrigger2, 0.0);
-    }
-    {
-        let mut input = app.world_mut().resource_mut::<VehicleInput>();
-        input.throttle = 0.3;
-        input.steer = 0.9;
-    }
-    app.update();
+    let pad = GamepadPad {
+        stick_x: -0.4,
+        ..GamepadPad::default()
+    };
     assert_eq!(
-        *app.world().resource::<VehicleInput>(),
+        fold_gamepad(
+            VehicleInput {
+                throttle: 0.3,
+                steer: 0.9,
+            },
+            &[pad],
+        ),
         VehicleInput {
             throttle: 0.3,
-            steer: -0.4
+            steer: -0.4,
         },
         "active stick overwrites steer and released triggers keep throttle"
     );
 
-    {
-        let mut gamepad = app.world_mut().get_mut::<Gamepad>(pad).expect("gamepad");
-        let _ = gamepad.analog_mut().set(GamepadAxis::LeftStickX, 0.15);
-        let _ = gamepad.analog_mut().set(GamepadButton::RightTrigger2, 0.1);
-    }
-    {
-        let mut input = app.world_mut().resource_mut::<VehicleInput>();
-        input.throttle = 0.42;
-        input.steer = -0.77;
-    }
-    app.update();
+    let boundary = GamepadPad {
+        stick_x: 0.15,
+        right_trigger: 0.1,
+        ..GamepadPad::default()
+    };
+    let previous = VehicleInput {
+        throttle: 0.42,
+        steer: -0.77,
+    };
     assert_eq!(
-        *app.world().resource::<VehicleInput>(),
-        VehicleInput {
-            throttle: 0.42,
-            steer: -0.77
-        },
+        fold_gamepad(previous, &[boundary]),
+        previous,
         "values exactly at the stick and trigger thresholds are ignored"
     );
 
-    {
-        let mut gamepad = app.world_mut().get_mut::<Gamepad>(pad).expect("gamepad");
-        let _ = gamepad.analog_mut().set(GamepadAxis::LeftStickX, 0.0);
-        let _ = gamepad.analog_mut().set(GamepadButton::RightTrigger2, 0.25);
-        let _ = gamepad.analog_mut().set(GamepadButton::LeftTrigger2, 0.75);
-    }
-    app.update();
+    let pad = GamepadPad {
+        right_trigger: 0.25,
+        left_trigger: 0.75,
+        ..GamepadPad::default()
+    };
     assert_eq!(
-        *app.world().resource::<VehicleInput>(),
+        fold_gamepad(
+            VehicleInput {
+                throttle: 0.3,
+                steer: -0.77,
+            },
+            &[pad],
+        ),
         VehicleInput {
             throttle: -0.5,
-            steer: -0.77
+            steer: -0.77,
         },
         "throttle is rt - lt when a trigger is active, steer stays"
+    );
+}
+
+#[test]
+fn disabled_gamepad_adapter_degrades_to_no_gamepad_input() {
+    let mut gamepad = GamepadInput::disabled();
+    gamepad.poll();
+    assert!(
+        gamepad.pads().is_empty(),
+        "disabled adapter exposes no pads"
+    );
+    assert!(
+        !gamepad.take_style_switch(),
+        "disabled adapter never requests a style switch"
+    );
+    let previous = VehicleInput {
+        throttle: 0.4,
+        steer: -0.3,
+    };
+    assert_eq!(
+        fold_gamepad(previous, &gamepad.pads()),
+        previous,
+        "missing/failed gilrs init leaves keyboard input unchanged"
     );
 }
 
@@ -708,7 +863,7 @@ fn touch_control_steers_relative_to_forward_and_auto_gases() {
 }
 
 #[test]
-fn apply_touch_auto_gas_system_overrides_only_with_an_active_world_direction() {
+fn touch_auto_gas_overrides_only_with_an_active_world_direction() {
     let keyboard_like = VehicleInput {
         throttle: -0.75,
         steer: 0.25,
@@ -813,148 +968,193 @@ fn apply_touch_auto_gas_system_overrides_only_with_an_active_world_direction() {
 }
 
 #[test]
-fn update_touch_stick_system_captures_the_lowest_pressed_touch_drags_and_releases() {
-    let mut app = App::new();
-    app.add_plugins(MinimalPlugins);
-    app.add_message::<TouchInput>();
-    app.init_resource::<Touches>();
-    app.init_resource::<TouchStick>();
-    app.add_systems(PreUpdate, touch_screen_input_system);
-    app.add_systems(Update, update_touch_stick);
-    app.finish();
-    let window = app.world_mut().spawn_empty().id();
+fn update_touch_stick_captures_the_lowest_pressed_touch_drags_and_releases() {
+    let point = |id, phase, x, y| TouchPoint {
+        id,
+        phase,
+        position: Vec2::new(x, y),
+    };
+    let mut stick = TouchStick::default();
 
     // Two pressed touches: the lowest id is captured deterministically (JS first pointerdown).
-    send_touch(
-        &mut app,
-        window,
-        5,
-        TouchPhase::Started,
-        Vec2::new(100.0, 100.0),
+    update_touch_stick(
+        &mut stick,
+        &[
+            point(5, TouchPhase::Started, 100.0, 100.0),
+            point(2, TouchPhase::Started, 40.0, 50.0),
+        ],
     );
-    send_touch(
-        &mut app,
-        window,
-        2,
-        TouchPhase::Started,
-        Vec2::new(40.0, 50.0),
-    );
-    app.update();
-    {
-        let stick = app.world().resource::<TouchStick>();
-        assert_eq!(stick.pointer_id, Some(2));
-        assert_eq!(stick.origin, Vec2::new(40.0, 50.0));
-        assert_eq!(stick.dir, Vec2::ZERO);
-        assert!(stick.active());
-    }
+    assert_eq!(stick.pointer_id, Some(2));
+    assert_eq!(stick.origin, Vec2::new(40.0, 50.0));
+    assert_eq!(stick.dir, Vec2::ZERO);
+    assert!(stick.active());
 
     // Drag the captured pointer: 10 px right scales to 10 / 40.
-    send_touch(
-        &mut app,
-        window,
-        2,
-        TouchPhase::Moved,
-        Vec2::new(50.0, 50.0),
+    update_touch_stick(
+        &mut stick,
+        &[
+            point(5, TouchPhase::Stationary, 100.0, 100.0),
+            point(2, TouchPhase::Moved, 50.0, 50.0),
+        ],
     );
-    app.update();
-    {
-        let stick = app.world().resource::<TouchStick>();
-        assert_eq!(stick.pointer_id, Some(2));
-        assert_eq!(stick.dir, Vec2::new(0.25, 0.0));
-    }
+    assert_eq!(stick.pointer_id, Some(2));
+    assert_eq!(stick.dir, Vec2::new(0.25, 0.0));
 
     // A lower-id press and a drag of another pressed pointer do not steal/replace the capture.
-    send_touch(
-        &mut app,
-        window,
-        1,
-        TouchPhase::Started,
-        Vec2::new(10.0, 20.0),
+    update_touch_stick(
+        &mut stick,
+        &[
+            point(1, TouchPhase::Started, 10.0, 20.0),
+            point(2, TouchPhase::Stationary, 50.0, 50.0),
+            point(5, TouchPhase::Moved, 200.0, 200.0),
+        ],
     );
-    send_touch(
-        &mut app,
-        window,
-        5,
-        TouchPhase::Moved,
-        Vec2::new(200.0, 200.0),
-    );
-    app.update();
-    {
-        let stick = app.world().resource::<TouchStick>();
-        assert_eq!(stick.pointer_id, Some(2));
-        assert_eq!(stick.origin, Vec2::new(40.0, 50.0));
-        assert_eq!(stick.dir, Vec2::new(0.25, 0.0));
-    }
+    assert_eq!(stick.pointer_id, Some(2));
+    assert_eq!(stick.origin, Vec2::new(40.0, 50.0));
+    assert_eq!(stick.dir, Vec2::new(0.25, 0.0));
 
     // Releasing the captured pointer ends the stick for that frame.
-    send_touch(
-        &mut app,
-        window,
-        2,
-        TouchPhase::Ended,
-        Vec2::new(50.0, 50.0),
+    update_touch_stick(
+        &mut stick,
+        &[
+            point(1, TouchPhase::Stationary, 10.0, 20.0),
+            point(2, TouchPhase::Ended, 50.0, 50.0),
+            point(5, TouchPhase::Stationary, 200.0, 200.0),
+        ],
     );
-    app.update();
-    {
-        let stick = app.world().resource::<TouchStick>();
-        assert_eq!(stick.pointer_id, None);
-        assert_eq!(stick.dir, Vec2::ZERO);
-        assert!(!stick.active());
-    }
+    assert_eq!(stick.pointer_id, None);
+    assert_eq!(stick.dir, Vec2::ZERO);
+    assert!(!stick.active());
 
     // With no capture the next update begins the lowest still-pressed id (1, not 5).
-    app.update();
-    {
-        let stick = app.world().resource::<TouchStick>();
-        assert_eq!(stick.pointer_id, Some(1));
-        assert_eq!(stick.origin, Vec2::new(10.0, 20.0));
-        assert_eq!(stick.dir, Vec2::ZERO);
-    }
-
-    // A canceled touch also releases the capture.
-    send_touch(
-        &mut app,
-        window,
-        1,
-        TouchPhase::Canceled,
-        Vec2::new(10.0, 20.0),
+    update_touch_stick(
+        &mut stick,
+        &[
+            point(1, TouchPhase::Stationary, 10.0, 20.0),
+            point(5, TouchPhase::Stationary, 200.0, 200.0),
+        ],
     );
-    app.update();
-    {
-        let stick = app.world().resource::<TouchStick>();
-        assert_eq!(stick.pointer_id, None);
-        assert_eq!(stick.dir, Vec2::ZERO);
-        assert!(!stick.active());
-    }
+    assert_eq!(stick.pointer_id, Some(1));
+    assert_eq!(stick.origin, Vec2::new(10.0, 20.0));
+    assert_eq!(stick.dir, Vec2::ZERO);
+
+    // A canceled touch also releases the capture; an ended touch cannot start a new capture.
+    update_touch_stick(
+        &mut stick,
+        &[
+            point(1, TouchPhase::Cancelled, 10.0, 20.0),
+            point(5, TouchPhase::Stationary, 200.0, 200.0),
+        ],
+    );
+    assert_eq!(stick.pointer_id, None);
+    assert_eq!(stick.dir, Vec2::ZERO);
+    assert!(!stick.active());
+
+    update_touch_stick(&mut stick, &[point(9, TouchPhase::Ended, 1.0, 1.0)]);
+    assert_eq!(stick.pointer_id, None);
+    assert!(!stick.active());
+}
+
+#[test]
+fn touch_style_switch_requires_a_second_active_touch_to_start() {
+    let point = |id, phase, x, y| TouchPoint {
+        id,
+        phase,
+        position: Vec2::new(x, y),
+    };
+
+    assert!(
+        !touch_style_switch(&[point(1, TouchPhase::Started, 10.0, 10.0)]),
+        "a single touch drives steering, not the style switch"
+    );
+    assert!(!touch_style_switch(&[point(
+        1,
+        TouchPhase::Stationary,
+        10.0,
+        10.0
+    )]));
+    assert!(
+        touch_style_switch(&[
+            point(1, TouchPhase::Stationary, 10.0, 10.0),
+            point(2, TouchPhase::Started, 20.0, 20.0),
+        ]),
+        "a second finger starting triggers the style switch"
+    );
+    assert!(
+        touch_style_switch(&[
+            point(1, TouchPhase::Started, 10.0, 10.0),
+            point(2, TouchPhase::Started, 20.0, 20.0),
+        ]),
+        "two fingers starting together trigger the style switch"
+    );
+    assert!(
+        !touch_style_switch(&[
+            point(1, TouchPhase::Stationary, 10.0, 10.0),
+            point(2, TouchPhase::Stationary, 20.0, 20.0),
+        ]),
+        "held second fingers do not repeat the toggle"
+    );
+    assert!(!touch_style_switch(&[
+        point(1, TouchPhase::Stationary, 10.0, 10.0),
+        point(2, TouchPhase::Ended, 20.0, 20.0),
+    ]));
+
+    // The second finger does not steal the steering capture from the first pointer.
+    let mut stick = TouchStick::default();
+    update_touch_stick(&mut stick, &[point(1, TouchPhase::Started, 10.0, 10.0)]);
+    update_touch_stick(
+        &mut stick,
+        &[
+            point(1, TouchPhase::Stationary, 10.0, 10.0),
+            point(2, TouchPhase::Started, 20.0, 20.0),
+        ],
+    );
+    assert_eq!(stick.pointer_id, Some(1));
+}
+
+#[test]
+fn apply_touch_auto_gas_reads_the_game_stick_state_and_input() {
+    let dir = TempDir::new("auto_gas");
+    let timer = LapTimer::new(&TRACK_CELLS, "input-test", dir.path());
+    let mut game = Game::with_lap_timer(Tuning::default(), timer);
+    game.input = VehicleInput {
+        throttle: -0.75,
+        steer: 0.25,
+    };
+
+    // Inactive stick leaves the input untouched.
+    apply_touch_auto_gas(&mut game);
+    assert_eq!(
+        game.input,
+        VehicleInput {
+            throttle: -0.75,
+            steer: 0.25,
+        }
+    );
+
+    // Active stick overrides the whole input using the game's vehicle heading.
+    game.touch_stick = stick_with_drag(Vec2::new(-20.0, 20.0));
+    apply_touch_auto_gas(&mut game);
+    assert_input_close(
+        game.input,
+        VehicleInput {
+            throttle: 1.0,
+            steer: 0.0,
+        },
+        "game touch auto-gas forwards",
+    );
 }
 
 #[test]
 fn update_lap_timer_treats_an_active_touch_as_input() {
-    let storage_dir = std::env::temp_dir().join(format!(
-        "starter_kit_racing_input_lap_timer_{}",
-        std::process::id()
-    ));
-    let timer = LapTimer::new(&TRACK_CELLS, "input-test", &storage_dir);
+    let dir = TempDir::new("lap_timer");
+    let timer = LapTimer::new(&TRACK_CELLS, "input-test", dir.path());
+    let mut game = Game::with_lap_timer(Tuning::default(), timer);
+    game.touch_stick.begin(1, Vec2::ZERO);
 
-    let mut stick = TouchStick::default();
-    stick.begin(1, Vec2::ZERO);
+    update_lap_timer(&mut game, 1.0 / 60.0);
 
-    let mut app = App::new();
-    app.add_plugins(MinimalPlugins);
-    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
-        1.0 / 60.0,
-    )));
-    app.insert_resource(VehicleInput::default());
-    app.insert_resource(stick);
-    app.insert_resource(timer);
-    app.add_systems(Update, update_lap_timer);
-    app.finish();
-    app.update();
-    app.world_mut()
-        .spawn((VehicleBody, Transform::from_xyz(-10.0, 0.5, -10.0)));
-    app.update();
-
-    let timer = app.world().resource::<LapTimer>();
+    let timer = &game.lap_timer;
     assert!(
         timer.running,
         "touch.active() starts the lap timer even with zero VehicleInput axes"

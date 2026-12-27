@@ -1,41 +1,34 @@
-//! Pure math unit tests (plan §6): steering/speed/accel curves, engine-free, golden numbers to 1e-4.
-//!
-//! Expected values are computed by hand from `origin/kit-Racing-godot/scripts/vehicle.gd`.
+//! Pure math and formula suite (plan §6): the port's own `Transform` (identity, composition,
+//! interpolation and local axes) plus the R2 engine-free formula sections (tuning Godot parity
+//! numbers, arcade steering/speed/acceleration curves, alignment, suspension spring/damper,
+//! respawn and model placement). Golden numbers to 1e-4 from
+//! `origin/kit-Racing-godot/scripts/vehicle.gd`.
 
-use std::f32::consts::{FRAC_PI_2, PI};
+use std::f32::consts::{FRAC_PI_2, PI, SQRT_2};
 
-// `bevy::math::Vec3` is glam's plain vector type: no app, no window, no engine.
-use bevy::math::Vec3;
-use bevy::prelude::Transform;
-
-use starter_kit_racing::audio::{
-    GearModel, db_to_linear, engine_pitch_step, engine_pitch_target, engine_throttle_factor,
-    engine_volume_db_step, engine_volume_db_target, gear_model_load, impact_volume_db, is_audible,
-    remap, skid_pitch_step, skid_pitch_target, skid_volume_db_step, skid_volume_db_target,
-    step_gear_model, synth_gain_step, synth_gain_target, synth_load, synth_rpm,
-};
 use starter_kit_racing::config::Tuning;
 use starter_kit_racing::input::apply_deadzone;
-use starter_kit_racing::vehicle::arcade;
-use starter_kit_racing::vehicle::model_basis;
+use starter_kit_racing::math::{Quat, Transform, Vec3};
+use starter_kit_racing::vehicle::{arcade, model_basis};
 
 const TOL: f32 = 1e-4;
 const DT: f32 = 1.0 / 60.0;
-
-fn close(actual: f32, expected: f32) -> bool {
-    (actual - expected).abs() < TOL
-}
+/// Relative tolerance for force-scale goldens: f32 has ~1.2e-7 relative precision, so a force of
+/// 3 600 N cannot hold the absolute 1e-4 gate (its ulp is ~2.4e-4).
+const REL_TOL: f32 = 1e-6;
 
 fn assert_close(actual: f32, expected: f32, what: &str) {
     assert!(
-        close(actual, expected),
+        (actual - expected).abs() < TOL,
         "{what}: expected {expected}, got {actual}"
     );
 }
 
-/// Relative tolerance for force-scale goldens: f32 has ~1.2e-7 relative precision, so a force of
-/// 3 600 N cannot hold the absolute 1e-4 gate (its ulp is ~2.4e-4).
-const REL_TOL: f32 = 1e-6;
+fn assert_close_vec(actual: Vec3, expected: Vec3, what: &str) {
+    assert_close(actual.x, expected.x, &format!("{what}.x"));
+    assert_close(actual.y, expected.y, &format!("{what}.y"));
+    assert_close(actual.z, expected.z, &format!("{what}.z"));
+}
 
 fn assert_close_rel(actual: f32, expected: f32, what: &str) {
     let scale = expected.abs().max(1.0);
@@ -45,6 +38,127 @@ fn assert_close_rel(actual: f32, expected: f32, what: &str) {
     );
 }
 
+#[test]
+fn transform_identity_and_constructors() {
+    let identity = Transform::IDENTITY;
+    assert_eq!(Transform::default(), identity);
+    assert_eq!(identity.translation, Vec3::ZERO);
+    assert_eq!(identity.rotation, Quat::IDENTITY);
+    assert_eq!(identity.scale, Vec3::ONE);
+
+    assert_eq!(
+        Transform::from_translation(Vec3::new(1.0, 2.0, 3.0)),
+        Transform {
+            translation: Vec3::new(1.0, 2.0, 3.0),
+            ..identity
+        }
+    );
+    assert_eq!(
+        Transform::from_rotation(Quat::from_rotation_x(0.3)),
+        Transform {
+            rotation: Quat::from_rotation_x(0.3),
+            ..identity
+        }
+    );
+    assert_eq!(
+        Transform::from_scale(Vec3::splat(2.0)),
+        Transform {
+            scale: Vec3::splat(2.0),
+            ..identity
+        }
+    );
+    assert_eq!(
+        Transform::from_xyz(4.0, 5.0, 6.0).translation,
+        Vec3::new(4.0, 5.0, 6.0)
+    );
+}
+
+#[test]
+fn transform_local_axes_follow_rotation_and_are_normalized() {
+    let identity = Transform::IDENTITY;
+    assert_close_vec(identity.local_x(), Vec3::X, "identity local_x");
+    assert_close_vec(identity.local_y(), Vec3::Y, "identity local_y");
+    assert_close_vec(identity.local_z(), Vec3::Z, "identity local_z");
+
+    let quarter_turn = Transform::from_rotation(Quat::from_rotation_z(FRAC_PI_2));
+    assert_close_vec(quarter_turn.local_x(), Vec3::Y, "rotated local_x");
+    assert_close_vec(quarter_turn.local_y(), -Vec3::X, "rotated local_y");
+    assert_close_vec(quarter_turn.local_z(), Vec3::Z, "rotated local_z");
+    for axis in [
+        quarter_turn.local_x(),
+        quarter_turn.local_y(),
+        quarter_turn.local_z(),
+    ] {
+        assert_close(axis.length(), 1.0, "axis length");
+    }
+}
+
+#[test]
+fn mul_transform_composes_parent_and_child() {
+    let parent = Transform {
+        translation: Vec3::new(1.0, 2.0, 3.0),
+        rotation: Quat::from_rotation_z(FRAC_PI_2),
+        scale: Vec3::splat(2.0),
+    };
+    let child = Transform {
+        translation: Vec3::new(1.0, 0.0, 0.0),
+        rotation: Quat::from_rotation_x(FRAC_PI_2),
+        scale: Vec3::new(1.0, 2.0, 1.0),
+    };
+
+    let composed = parent.mul_transform(&child);
+    // parent.translation + parent.rotation * (child.translation * parent.scale):
+    // (1,2,3) + Rz(90) * ((1,0,0)*2) = (1,2,3) + (0,2,0) = (1,4,3).
+    assert_close_vec(
+        composed.translation,
+        Vec3::new(1.0, 4.0, 3.0),
+        "composed translation",
+    );
+    assert_close_vec(composed.scale, Vec3::new(2.0, 4.0, 2.0), "composed scale");
+    // R = Rz(90)*Rx(90): columns are X->Y, Y->Z, Z->X.
+    assert_close_vec(composed.local_x(), Vec3::Y, "composed local_x");
+    assert_close_vec(composed.local_y(), Vec3::Z, "composed local_y");
+    assert_close_vec(composed.local_z(), Vec3::X, "composed local_z");
+}
+
+#[test]
+fn lerp_interpolates_translation_rotation_and_scale() {
+    let start = Transform {
+        translation: Vec3::ZERO,
+        rotation: Quat::IDENTITY,
+        scale: Vec3::ONE,
+    };
+    let end = Transform {
+        translation: Vec3::new(2.0, 4.0, 6.0),
+        rotation: Quat::from_rotation_z(FRAC_PI_2),
+        scale: Vec3::new(3.0, 3.0, 3.0),
+    };
+
+    let mid = start.lerp(&end, 0.5);
+    assert_close_vec(mid.translation, Vec3::new(1.0, 2.0, 3.0), "mid translation");
+    assert_close_vec(mid.scale, Vec3::new(2.0, 2.0, 2.0), "mid scale");
+
+    // Slerp halfway to a 90 degree rotation gives a 45 degree rotation.
+    let c = 1.0 / SQRT_2;
+    assert_close_vec(
+        mid.local_x(),
+        Vec3::new(c, c, 0.0),
+        "mid local_x (45 degrees)",
+    );
+    assert_close_vec(
+        mid.local_y(),
+        Vec3::new(-c, c, 0.0),
+        "mid local_y (45 degrees)",
+    );
+    let at_start = start.lerp(&end, 0.0);
+    assert_close_vec(at_start.translation, start.translation, "t=0 translation");
+    assert_close_vec(at_start.scale, start.scale, "t=0 scale");
+    assert_close_vec(at_start.local_x(), start.local_x(), "t=0 local_x");
+    let at_end = start.lerp(&end, 1.0);
+    assert_close_vec(at_end.translation, end.translation, "t=1 translation");
+    assert_close_vec(at_end.scale, end.scale, "t=1 scale");
+    assert_close_vec(at_end.local_x(), end.local_x(), "t=1 local_x");
+}
 #[test]
 fn tuning_holds_the_godot_parity_numbers() {
     let t = Tuning::default();
@@ -501,8 +615,7 @@ fn vehicle_state_defaults_match_the_godot_scene() {
 
 #[test]
 fn model_transform_subtracts_the_godot_model_offset_and_uses_the_aligned_basis() {
-    use starter_kit_racing::vehicle::VehicleState;
-    use starter_kit_racing::vehicle::visuals::model_transform;
+    use starter_kit_racing::vehicle::{VehicleState, model_transform};
 
     let t = Tuning::default();
     assert_close(
@@ -883,114 +996,9 @@ fn suspension_drive_and_brake_policy_reverses_only_at_low_speed() {
     );
 }
 
-// --- M6 T1: visual and effects tuning + engine-free formulas (S3, S5, S6) ---------------------------
-
-#[test]
-fn drift_intensity_and_the_smoke_threshold_follow_vehicle_gd() {
-    use starter_kit_racing::vehicle::VehicleState;
-    use starter_kit_racing::vehicle::visuals::{drift_intensity, should_emit_smoke};
-
-    let t = Tuning::default();
-    assert_close(t.drift_threshold, 0.25, "Godot drift threshold");
-    assert_close(t.drift_lean_weight, 2.0, "Godot lean weight");
-
-    // Godot: abs(linear_speed - acceleration) + abs(lean) * 2.0 = |0.6-0.3| + 0.1*2 = 0.5.
-    let state = VehicleState {
-        speed: 0.6,
-        acceleration: 0.3,
-        ..VehicleState::default()
-    };
-    let intensity = drift_intensity(&state, 0.1, &t);
-    assert_close(intensity, 0.5, "drift intensity");
-    assert!(should_emit_smoke(intensity, &t), "0.5 is above 0.25");
-
-    // Lean is absolute: negative lean weighs the same.
-    let level = VehicleState {
-        speed: 0.4,
-        acceleration: 0.4,
-        ..VehicleState::default()
-    };
-    assert_close(drift_intensity(&level, -0.2, &t), 0.4, "abs lean");
-
-    // Strict threshold: exactly 0.25 does not emit; 0.251 does.
-    let boundary = VehicleState {
-        speed: 0.5,
-        acceleration: 0.25,
-        ..VehicleState::default()
-    };
-    let at_threshold = drift_intensity(&boundary, 0.0, &t);
-    assert_close(at_threshold, 0.25, "exact threshold intensity");
-    assert!(!should_emit_smoke(at_threshold, &t), "strictly above 0.25");
-    assert!(
-        should_emit_smoke(at_threshold + 0.001, &t),
-        "above 0.25 emits"
-    );
-}
-
-#[test]
-fn body_lean_pitch_and_rest_follow_vehicle_gd() {
-    use starter_kit_racing::vehicle::visuals::{
-        body_lean_step, body_lean_target, body_pitch_step, body_pitch_target, body_rest_step,
-    };
-
-    let t = Tuning::default();
-    assert_close(t.body_lean_gain, 0.2, "Godot 1/5");
-    assert_close(t.body_lean_rate, 5.0, "Godot lean rate delta*5");
-    assert_close(t.body_pitch_divisor, 6.0, "Godot pitch divisor 6");
-    assert_close(t.body_pitch_rate, 10.0, "Godot pitch rate delta*10");
-
-    // Godot: -input.x / 5 * linear_speed = -1 * 0.2 * 0.5 = -0.1.
-    let lean_target = body_lean_target(1.0, 0.5, &t);
-    assert_close(lean_target, -0.1, "lean target");
-    // lerp_angle(0, -0.1, delta*5) with delta=1/60 -> -0.1 * (1/12).
-    assert_close(
-        body_lean_step(0.0, lean_target, DT, &t),
-        -0.1 / 12.0,
-        "lean step",
-    );
-
-    // Godot: -(speed - acceleration) / 6 = -(0.6 - 0.3) / 6 = -0.05.
-    let pitch_target = body_pitch_target(0.6, 0.3, &t);
-    assert_close(pitch_target, -0.05, "pitch target");
-    // lerp_angle(0, -0.05, delta*10) with delta=1/60 -> -0.05 * (1/6).
-    assert_close(
-        body_pitch_step(0.0, pitch_target, DT, &t),
-        -0.05 / 6.0,
-        "pitch step",
-    );
-
-    // Godot: vehicle_body.position lerps to (0, 0.2, 0) at delta*5.
-    assert_eq!(t.body_rest_offset, Vec3::new(0.0, 0.2, 0.0));
-    let rest = body_rest_step(Vec3::new(0.0, 0.4, 0.0), DT, &t);
-    assert_close(rest.y, 0.4 - 0.2 / 12.0, "body rest lerp");
-}
-
-#[test]
-fn wheel_spin_and_front_yaw_follow_vehicle_gd() {
-    use starter_kit_racing::vehicle::visuals::{wheel_spin_step, wheel_yaw_step, wheel_yaw_target};
-
-    let t = Tuning::default();
-    assert_close(t.wheel_yaw_divisor, 1.5, "Godot -input.x/1.5");
-    assert_close(t.wheel_yaw_rate, 10.0, "Godot yaw rate delta*10");
-
-    // Godot: all wheels rotation.x += acceleration (a readout, no delta scaling).
-    assert_close(wheel_spin_step(1.0, 0.5, &t), 1.5, "wheel spin accumulates");
-    assert_close(wheel_spin_step(0.0, 0.25, &t), 0.25, "wheel spin from rest");
-
-    // Godot: front yaw target -input.x / 1.5 = -0.66667, step delta*10 = 1/6.
-    let target = wheel_yaw_target(1.0, &t);
-    assert_close(target, -1.0 / 1.5, "front yaw target");
-    assert_close(
-        wheel_yaw_step(0.0, target, DT, &t),
-        (-1.0 / 1.5) / 6.0,
-        "front yaw step",
-    );
-}
-
 #[test]
 fn per_style_model_offset_keeps_arcade_parity_and_seats_the_suspension_chassis() {
-    use starter_kit_racing::vehicle::ControllerStyle;
-    use starter_kit_racing::vehicle::visuals::model_offset_y_for;
+    use starter_kit_racing::vehicle::{ControllerStyle, model_offset_y_for};
 
     let t = Tuning::default();
     assert_close(
@@ -1005,564 +1013,5 @@ fn per_style_model_offset_keeps_arcade_parity_and_seats_the_suspension_chassis()
         model_offset_y_for(ControllerStyle::Suspension, &t),
         t.suspension_model_offset_y,
         "suspension picks its own offset",
-    );
-}
-
-#[test]
-fn motorcycle_lean_and_fork_yaw_follow_vehicle_motorcycle_gd() {
-    use starter_kit_racing::vehicle::visuals::{
-        fork_yaw_step, fork_yaw_target, motorcycle_lean_step, motorcycle_lean_target,
-    };
-
-    let t = Tuning::default();
-    assert_close(t.motorcycle_lean_gain, 1.0, "Godot input.x*linear_speed");
-    assert_close(
-        t.motorcycle_lean_rate,
-        3.0,
-        "Godot motorcycle lean rate delta*3",
-    );
-    assert_close(t.motorcycle_fork_yaw_divisor, 1.5, "Godot -input.x/1.5");
-    assert_close(
-        t.motorcycle_fork_yaw_rate,
-        5.0,
-        "Godot fork yaw rate delta*5",
-    );
-
-    // Godot motorcycle: motorcycle.rotation.z -> input.x * linear_speed at delta*3.
-    let lean_target = motorcycle_lean_target(1.0, 0.5, &t);
-    assert_close(lean_target, 0.5, "motorcycle lean target");
-    assert_close(
-        motorcycle_lean_step(0.0, lean_target, DT, &t),
-        0.5 * 3.0 / 60.0,
-        "motorcycle lean step",
-    );
-
-    // Godot motorcycle: fork.rotation.y -> -input.x / 1.5 at delta*5.
-    let fork_target = fork_yaw_target(1.0, &t);
-    assert_close(fork_target, -1.0 / 1.5, "fork yaw target");
-    assert_close(
-        fork_yaw_step(0.0, fork_target, DT, &t),
-        (-1.0 / 1.5) * (5.0 / 60.0),
-        "fork yaw step",
-    );
-}
-
-#[test]
-fn smoke_particles_follow_the_js_pool_curves_and_deterministic_jitter() {
-    use starter_kit_racing::effects::FxRng;
-    use starter_kit_racing::effects::smoke::{
-        smoke_damping, smoke_emit_sample, smoke_opacity, smoke_size, smoke_t,
-    };
-
-    let t = Tuning::default();
-    assert_eq!(t.smoke_pool_size, 1280, "JS POOL_SIZE");
-    assert_eq!(t.smoke_particles_per_emit, 3, "JS PARTICLES_PER_EMIT");
-    assert_close(t.smoke_emit_jitter, 0.15, "JS EMIT_JITTER");
-    assert_close(t.smoke_base_size, 1.0, "JS BASE_SIZE");
-    assert_close(t.smoke_max_life, 2.5, "JS MAX_LIFE");
-    assert_close(t.smoke_opacity_max, 0.25, "JS opacity (1-t)*0.25");
-    assert_close(t.smoke_size_start, 0.5, "JS size 0.5 + t*2.5");
-    assert_close(t.smoke_size_growth, 2.5, "JS size growth");
-    assert_close(t.smoke_velocity_y_min, 0.5, "JS velocity y floor");
-    assert_close(t.smoke_velocity_y_range, 0.5, "JS velocity y range");
-    assert_close(t.smoke_velocity_xz_spread, 0.2, "JS velocity xz spread");
-    assert_close(t.smoke_road_y_offset, 0.05, "JS roadY + 0.05");
-    assert_close(t.smoke_damping_rate, 1.0, "JS damping = 1 - dt");
-    // JS material 0x5E5F6B = (94, 95, 107) / 255.
-    assert_close(t.smoke_color.x, 94.0 / 255.0, "smoke color r");
-    assert_close(t.smoke_color.y, 95.0 / 255.0, "smoke color g");
-    assert_close(t.smoke_color.z, 107.0 / 255.0, "smoke color b");
-
-    // JS: t = 1 - life * INV_MAX_LIFE; opacity = (1 - t) * 0.25; size = initial * (0.5 + t*2.5).
-    assert_close(smoke_t(1.25, &t), 0.5, "elapsed t at half life");
-    assert_close(smoke_opacity(0.25, &t), 0.1875, "opacity at t=0.25");
-    assert_close(smoke_opacity(1.0, &t), 0.0, "opacity at end of life");
-    assert_close(smoke_size(0.8, 0.5, &t), 1.4, "size at t=0.5");
-    assert_close(smoke_damping(DT, &t), 1.0 - DT, "velocity damping per step");
-
-    // Deterministic seeded jitter (L1): same seed, same sequence; every draw inside its JS range.
-    let mut a = FxRng::new(7);
-    let mut b = FxRng::new(7);
-    for _ in 0..8 {
-        let first = smoke_emit_sample(&mut a, &t);
-        let second = smoke_emit_sample(&mut b, &t);
-        assert_eq!(first, second, "same seed produces the same sample");
-        assert!(
-            first.position_jitter.x.abs() <= t.smoke_emit_jitter * 0.5,
-            "x jitter "
-        );
-        assert!(
-            first.position_jitter.z.abs() <= t.smoke_emit_jitter * 0.5,
-            "z jitter"
-        );
-        assert!(
-            (0.0..=t.smoke_emit_jitter).contains(&first.position_jitter.y),
-            "y jitter"
-        );
-        assert!(
-            (0.5..=1.0).contains(&first.initial_size),
-            "initial size range"
-        );
-        assert!(first.velocity.x.abs() <= 0.1, "velocity x range");
-        assert!(first.velocity.z.abs() <= 0.1, "velocity z range");
-        assert!((0.5..=1.0).contains(&first.velocity.y), "velocity y range");
-    }
-    // Different seeds diverge.
-    let mut c = FxRng::new(8);
-    let mut a = FxRng::new(7);
-    assert_ne!(smoke_emit_sample(&mut a, &t), smoke_emit_sample(&mut c, &t));
-}
-
-#[test]
-fn drift_marks_gate_alpha_and_ribbon_geometry_follow_driftmarks_js() {
-    use starter_kit_racing::effects::drift_marks::{
-        ground_mark_y, mark_alpha, next_ring_index, ribbon_segment, should_emit_marks,
-    };
-
-    let t = Tuning::default();
-    assert_eq!(t.drift_mark_max_segments, 4096, "JS MAX_SEGMENTS");
-    assert_close(t.drift_mark_width, 0.08, "JS WIDTH");
-    assert_close(t.drift_mark_y_offset, 0.05, "JS Y_OFFSET");
-    assert_close(
-        t.drift_mark_min_segment_length,
-        0.02,
-        "JS MIN_SEGMENT_LENGTH",
-    );
-    assert_close(t.drift_mark_threshold, 0.5, "JS INTENSITY_MIN");
-    assert_close(t.drift_mark_intensity_max, 2.0, "JS INTENSITY_MAX");
-    assert_close(t.drift_mark_emit_speed_min, 0.15, "JS |linearSpeed| > 0.15");
-    assert_close(t.drift_mark_opacity, 0.5, "JS opacity 0.5");
-    // JS material 0x111111 = (17, 17, 17) / 255.
-    assert_close(t.drift_mark_color.x, 17.0 / 255.0, "mark color r");
-    assert_close(t.drift_mark_color.y, 17.0 / 255.0, "mark color g");
-    assert_close(t.drift_mark_color.z, 17.0 / 255.0, "mark color b");
-
-    // JS: emit = driftIntensity > 0.5 && |linearSpeed| > 0.15 (both strict).
-    assert!(should_emit_marks(0.6, 0.2, &t), "above both gates");
-    assert!(should_emit_marks(0.8, -0.2, &t), "abs speed");
-    assert!(
-        !should_emit_marks(0.5, 0.2, &t),
-        "intensity must exceed 0.5"
-    );
-    assert!(!should_emit_marks(0.8, 0.15, &t), "speed must exceed 0.15");
-
-    // alpha = clamp((intensity - 0.5) / (2.0 - 0.5), 0, 1).
-    assert_close(mark_alpha(0.5, &t), 0.0, "alpha at min");
-    assert_close(mark_alpha(1.25, &t), 0.5, "alpha at mid intensity");
-    assert_close(mark_alpha(2.0, &t), 1.0, "alpha at max");
-    assert_close(mark_alpha(3.0, &t), 1.0, "alpha clamps above max");
-    assert_close(mark_alpha(0.2, &t), 0.0, "alpha clamps below min");
-
-    // groundY = ground + 0.05.
-    assert_close(ground_mark_y(0.0, &t), 0.05, "mark height above ground");
-
-    // Ribbon segment: side vector (dir.z, 0, -dir.x) * WIDTH over a 1 m straight segment.
-    let prev = Vec3::new(0.0, 0.05, 0.0);
-    let current = Vec3::new(1.0, 0.05, 0.0);
-    let segment = ribbon_segment(prev, current, 1.25, &t).expect("1 m segment is long enough");
-    let p_left = Vec3::new(0.0, 0.05, -0.08);
-    let p_right = Vec3::new(0.0, 0.05, 0.08);
-    let c_left = Vec3::new(1.0, 0.05, -0.08);
-    let c_right = Vec3::new(1.0, 0.05, 0.08);
-    for (i, vertex) in segment.vertices.iter().enumerate() {
-        let expected = match i {
-            0 => p_left,
-            1 => p_right,
-            2 => c_right,
-            3 => p_left,
-            4 => c_right,
-            5 => c_left,
-            other => panic!("unexpected vertex index {other}"),
-        };
-        assert_close(vertex.x, expected.x, "ribbon vertex x");
-        assert_close(vertex.y, expected.y, "ribbon vertex y");
-        assert_close(vertex.z, expected.z, "ribbon vertex z");
-        assert_close(segment.alpha[i], 0.5, "ribbon vertex alpha");
-    }
-
-    // JS skips segments shorter than MIN_SEGMENT_LENGTH (strict): 0.01 m skipped, 0.02 m kept.
-    let short = Vec3::new(0.0, 0.05, 0.01);
-    assert!(
-        ribbon_segment(prev, short, 1.0, &t).is_none(),
-        "skip short segment"
-    );
-    let exact = Vec3::new(0.02, 0.05, 0.0);
-    assert!(
-        ribbon_segment(prev, exact, 1.0, &t).is_some(),
-        "0.02 m is not shorter than 0.02"
-    );
-    assert!(
-        ribbon_segment(prev, prev, 1.0, &t).is_none(),
-        "degenerate segment skipped"
-    );
-
-    // Ring buffer wraps at MAX_SEGMENTS.
-    assert_eq!(next_ring_index(0, &t), 1);
-    assert_eq!(next_ring_index(4095, &t), 0);
-}
-
-#[test]
-fn audio_tuning_holds_the_godot_and_js_audio_numbers() {
-    let t = Tuning::default();
-    // Godot vehicle.gd:149-160 engine remaps.
-    assert_close(t.engine_volume_db_min, -15.0, "engine volume db min");
-    assert_close(t.engine_volume_db_max, -5.0, "engine volume db max");
-    assert_close(t.engine_volume_input_max, 1.5, "engine volume input max");
-    assert_close(t.engine_volume_rate, 5.0, "engine volume rate");
-    assert_close(t.engine_pitch_min, 0.5, "engine pitch min");
-    assert_close(t.engine_pitch_max, 3.0, "engine pitch max");
-    assert_close(t.engine_pitch_rate, 2.0, "engine pitch rate");
-    assert_close(
-        t.engine_throttle_pitch_bonus,
-        0.2,
-        "engine throttle pitch bonus",
-    );
-    assert_close(
-        t.engine_throttle_pitch_threshold,
-        0.1,
-        "engine throttle pitch threshold",
-    );
-    // Godot vehicle.gd:163-176 skid remaps.
-    assert_close(t.skid_volume_db_min, -10.0, "skid volume db min");
-    assert_close(t.skid_volume_db_max, 0.0, "skid volume db max");
-    assert_close(t.skid_volume_db_off, -80.0, "skid volume db off");
-    assert_close(t.skid_volume_rate, 10.0, "skid volume rate");
-    assert_close(t.skid_intensity_max, 2.0, "skid intensity max");
-    assert_close(t.skid_pitch_min, 1.0, "skid pitch min");
-    assert_close(t.skid_pitch_max, 3.0, "skid pitch max");
-    assert_close(t.skid_pitch_rate, 0.1, "skid pitch rate");
-    // Godot vehicle.gd:187-196 impact remap.
-    assert_close(t.impact_max_velocity, 6.0, "impact max velocity");
-    assert_close(t.impact_volume_db_min, -20.0, "impact volume db min");
-    assert_close(t.impact_volume_db_max, 0.0, "impact volume db max");
-    // JS Audio.js 3-gear model constants.
-    assert_eq!(t.engine_gear_count, 3, "gear count");
-    assert_close(t.engine_upshift_rpm, 0.92, "upshift rpm");
-    assert_close(t.engine_downshift_rpm, 0.35, "downshift rpm");
-    assert_close(t.engine_shift_cooldown, 0.35, "shift cooldown");
-    assert_close(t.engine_shift_cut, 0.12, "shift cut");
-    assert_close(t.engine_rpm_rise_rate, 4.0, "rise rate");
-    assert_close(t.engine_rpm_fall_rate, 4.0, "fall rate");
-    assert_close(t.engine_rpm_rise_load_base, 0.3, "rise load base");
-    assert_close(t.engine_in_gear_gain, 0.85, "in gear gain");
-    assert_close(t.engine_load_rpm_gain, 0.2, "load rpm gain");
-    assert_close(t.engine_rpm_clamp_max, 1.05, "rpm clamp max");
-    assert_close(t.engine_upshift_rpm_reset, 0.45, "upshift rpm reset");
-    assert_close(t.engine_downshift_rpm_reset, 0.78, "downshift rpm reset");
-    assert_close(t.engine_upshift_load_gate, 0.1, "upshift load gate");
-    assert_close(t.synth_rpm_idle, 1000.0, "synth rpm idle");
-    assert_close(t.synth_rpm_max, 6700.0, "synth rpm max");
-    assert_close(t.synth_gain_min, 0.06, "synth gain min");
-    assert_close(t.synth_gain_max, 0.3, "synth gain max");
-    assert_close(t.synth_gain_input_max, 1.5, "synth gain input max");
-    assert_close(t.synth_gain_time_constant, 0.08, "synth gain time constant");
-    // JS ImpactSound.js constants.
-    assert_close(t.impact_duration, 0.6, "impact duration");
-    assert_close(t.impact_hard_velocity, 2.5, "impact hard velocity");
-    assert_close(t.impact_hardness_soft, 0.4, "impact hardness soft");
-    assert_close(t.impact_hardness_hard, 1.0, "impact hardness hard");
-    assert_eq!(t.impact_variations, 3, "impact variations");
-    assert_close(t.impact_normalize_peak, 0.9, "impact normalize peak");
-    // Audible gate.
-    assert_close(t.audio_max_distance, 60.0, "audio max distance");
-}
-
-#[test]
-fn audio_engine_remaps_follow_vehicle_gd() {
-    let t = Tuning::default();
-    // speed_factor = clamp(|speed|, 0, 1); throttle_factor = clamp(|throttle|, 0, 1).
-    assert_close(engine_throttle_factor(0.4), 0.4, "throttle factor");
-    assert_close(
-        engine_throttle_factor(-0.6),
-        0.6,
-        "throttle factor uses abs",
-    );
-    assert_close(engine_throttle_factor(2.0), 1.0, "throttle factor clamps");
-
-    // remap(speed + throttle * 0.5, 0, 1.5, -15, -5).
-    assert_close(
-        engine_volume_db_target(0.0, 0.0, &t),
-        -15.0,
-        "engine volume at rest",
-    );
-    assert_close(
-        engine_volume_db_target(1.0, 1.0, &t),
-        -5.0,
-        "engine volume full speed and throttle",
-    );
-    assert_close(
-        engine_volume_db_target(0.5, 0.0, &t),
-        -11.666_667,
-        "engine volume half speed",
-    );
-    assert_close(
-        engine_volume_db_target(0.25, 0.5, &t),
-        -11.666_667,
-        "engine volume throttle adds half weight",
-    );
-    assert_close(
-        engine_volume_db_target(-0.5, -0.5, &t),
-        -10.0,
-        "engine volume uses abs speed and throttle",
-    );
-    // Volume step: lerp(volume_db, target, delta * 5).
-    assert_close(
-        engine_volume_db_step(-15.0, -5.0, DT, &t),
-        -14.166_667,
-        "engine volume step",
-    );
-
-    // pitch target: remap(speed_factor, 0, 1, 0.5, 3) + 0.2 if throttle_factor > 0.1.
-    assert_close(engine_pitch_target(0.0, 0.0, &t), 0.5, "pitch at rest");
-    assert_close(engine_pitch_target(1.0, 0.0, &t), 3.0, "pitch full speed");
-    assert_close(engine_pitch_target(0.5, 0.0, &t), 1.75, "pitch half speed");
-    assert_close(
-        engine_pitch_target(0.5, 0.2, &t),
-        1.95,
-        "pitch throttle bonus above threshold",
-    );
-    assert_close(
-        engine_pitch_target(0.5, 0.1, &t),
-        1.75,
-        "pitch throttle bonus is strict above 0.1",
-    );
-    assert_close(
-        engine_pitch_target(0.5, -0.2, &t),
-        1.95,
-        "pitch throttle bonus uses abs throttle",
-    );
-    // Pitch step: lerp(pitch, target, delta * 2).
-    assert_close(
-        engine_pitch_step(0.5, 3.0, DT, &t),
-        0.583_333_3,
-        "engine pitch step",
-    );
-}
-
-#[test]
-fn audio_skid_and_impact_remaps_follow_vehicle_gd() {
-    let t = Tuning::default();
-    // Skid gate: drift_intensity > 0.25 (strict; tuning.drift_threshold).
-    assert_close(
-        skid_volume_db_target(0.25, &t),
-        -80.0,
-        "skid off at the threshold",
-    );
-    assert_close(
-        skid_volume_db_target(0.2, &t),
-        -80.0,
-        "skid off below the threshold",
-    );
-    // remap(clamp(intensity, 0.25, 2.0), 0.25, 2.0, -10, 0).
-    assert_close(
-        skid_volume_db_target(0.26, &t),
-        -9.942_857,
-        "skid volume just above the threshold",
-    );
-    assert_close(
-        skid_volume_db_target(1.0, &t),
-        -5.714_285_5,
-        "skid volume at mid intensity",
-    );
-    assert_close(
-        skid_volume_db_target(2.0, &t),
-        0.0,
-        "skid volume at max intensity",
-    );
-    assert_close(
-        skid_volume_db_target(3.5, &t),
-        0.0,
-        "skid volume clamps above max",
-    );
-    // Skid volume step: lerp(volume_db, target, delta * 10).
-    assert_close(
-        skid_volume_db_step(-80.0, 0.0, DT, &t),
-        -66.666_664,
-        "skid volume step",
-    );
-    // Skid pitch target: clamp(|speed|, 1, 3); step: lerp(pitch, target, 0.1).
-    assert_close(skid_pitch_target(0.0, &t), 1.0, "skid pitch floor");
-    assert_close(skid_pitch_target(2.0, &t), 2.0, "skid pitch mid");
-    assert_close(
-        skid_pitch_target(-2.5, &t),
-        2.5,
-        "skid pitch uses abs speed",
-    );
-    assert_close(skid_pitch_target(4.0, &t), 3.0, "skid pitch ceiling");
-    assert_close(
-        skid_pitch_step(1.0, 3.0, &t),
-        1.2,
-        "skid pitch step is a per-frame 0.1 lerp",
-    );
-
-    // Impact: clamp(remap(relative_speed, 0, 6, -20, 0), -20, 0), one-shot.
-    assert_close(impact_volume_db(0.0, &t), -20.0, "impact at rest");
-    assert_close(impact_volume_db(3.0, &t), -10.0, "impact mid speed");
-    assert_close(impact_volume_db(6.0, &t), 0.0, "impact ceiling");
-    assert_close(impact_volume_db(9.0, &t), 0.0, "impact clamps above 6");
-    assert_close(impact_volume_db(-1.0, &t), -20.0, "impact clamps below 0");
-
-    // Volume conversion and the off-screen gate.
-    assert_close(db_to_linear(0.0), 1.0, "0 dB is unity");
-    assert_close(db_to_linear(-20.0), 0.1, "-20 dB");
-    assert_close(db_to_linear(-15.0), 0.177_827_9, "-15 dB");
-    assert_close(db_to_linear(-5.0), 0.562_341_3, "-5 dB");
-    assert_close(remap(0.75, 0.0, 1.5, 0.06, 0.3), 0.18, "generic remap");
-    assert!(is_audible(0.0, &t), "at the listener is audible");
-    assert!(is_audible(60.0, &t), "at the max distance is audible");
-    assert!(!is_audible(60.001, &t), "beyond max distance is off-screen");
-    assert!(!is_audible(120.0, &t), "far away is off-screen");
-}
-
-#[test]
-fn audio_engine_gear_model_follows_the_js_three_gear_curve() {
-    let t = Tuning::default();
-    assert_close(gear_model_load(0.7), 0.7, "load is forward throttle");
-    assert_close(gear_model_load(-0.5), 0.0, "brake or reverse is no load");
-    assert_close(gear_model_load(1.5), 1.0, "load clamps");
-
-    // Audio.js constructor state: rpm 0, gear 0, cooldown 0.
-    let initial = GearModel::default();
-    assert_close(initial.rpm, 0.0, "initial rpm");
-    assert_eq!(initial.gear, 0, "initial gear");
-    assert_close(initial.shift_cooldown, 0.0, "initial cooldown");
-
-    // Rising rate = rise_rate * (0.3 + load): speed 0.5, throttle 0, gear 0.
-    // inGear = clamp((0.5 - 0) / (1/3), 0, 1) = 1; target = 1 * 0.85 + 0 = 0.85.
-    // rate = 4 * 0.3 = 1.2; t = min(1, dt * 1.2) = 0.02; rpm = 0 + 0.85 * 0.02.
-    let mut model = GearModel::default();
-    step_gear_model(&mut model, DT, 0.5, 0.0, &t);
-    assert_close(model.rpm, 0.017, "gear model rpm after one rising step");
-    assert_eq!(model.gear, 0);
-
-    // Falling rate = fall_rate: speed 0 with rpm 0.5.
-    let mut model = GearModel {
-        rpm: 0.5,
-        gear: 0,
-        shift_cooldown: 0.0,
-    };
-    step_gear_model(&mut model, DT, 0.0, 0.0, &t);
-    assert_close(
-        model.rpm,
-        0.5 * (1.0 - 4.0 * DT),
-        "gear model rpm after one falling step",
-    );
-
-    // Full throttle at full speed climbs through the gears and saturates at the top gear.
-    let mut model = GearModel::default();
-    let mut saw_gear_one = false;
-    for _ in 0..240 {
-        step_gear_model(&mut model, DT, 1.0, 1.0, &t);
-        if model.gear == 1 {
-            saw_gear_one = true;
-        }
-        assert!(model.gear <= 2, "never exceeds the top gear");
-        assert!(model.rpm <= 1.05 + TOL, "rpm stays clamped");
-    }
-    assert!(saw_gear_one, "upshifts through gear one");
-    assert_eq!(model.gear, 2, "settles in the top gear at full speed");
-    assert!(model.rpm > 0.92, "top gear revs high");
-
-    // Decelerating from the top gear downshifts through the gears back to the bottom.
-    let mut model = GearModel {
-        rpm: 1.0,
-        gear: 2,
-        shift_cooldown: 0.0,
-    };
-    let mut saw_gear_one = false;
-    for _ in 0..240 {
-        step_gear_model(&mut model, DT, 0.0, 0.0, &t);
-        if model.gear == 1 {
-            saw_gear_one = true;
-        }
-        assert!(model.gear >= 0, "never drops below the bottom gear");
-    }
-    assert!(saw_gear_one, "downshifts through gear one");
-    assert_eq!(model.gear, 0, "settles in the bottom gear at rest");
-    assert!(model.rpm < 0.35, "bottom gear revs low at rest");
-
-    // Upshift only fires with load > 0.1 (0.92 rpm, gear 0, no load): stays in gear.
-    let mut model = GearModel {
-        rpm: 0.95,
-        gear: 0,
-        shift_cooldown: 0.0,
-    };
-    step_gear_model(&mut model, DT, 1.0, 0.0, &t);
-    assert_eq!(model.gear, 0, "no upshift without load");
-
-    // Downshift fires when rpm < 0.35 and gear > 0: gear 1 -> 0, rpm reset to 0.78.
-    let mut model = GearModel {
-        rpm: 0.30,
-        gear: 1,
-        shift_cooldown: 0.0,
-    };
-    step_gear_model(&mut model, DT, 0.0, 0.0, &t);
-    assert_eq!(model.gear, 0, "downshift at low rpm");
-    assert_close(model.rpm, 0.78, "downshift resets rpm to 0.78");
-    assert_close(model.shift_cooldown, 0.35, "downshift starts the cooldown");
-
-    // Shift cooldown blocks shifts.
-    let mut model = GearModel {
-        rpm: 0.95,
-        gear: 0,
-        shift_cooldown: 0.1,
-    };
-    step_gear_model(&mut model, DT, 1.0, 1.0, &t);
-    assert_eq!(model.gear, 0, "cooldown blocks the upshift");
-    assert_close(
-        model.shift_cooldown,
-        0.1 - DT,
-        "cooldown counts down with delta",
-    );
-
-    // Synth RPM maps the 0..1 gear-model rpm into the synth range, load is cut while shifting.
-    let model = GearModel {
-        rpm: 0.5,
-        gear: 1,
-        shift_cooldown: 0.0,
-    };
-    assert_close(synth_rpm(&model, &t), 3850.0, "synth rpm at half scale");
-    assert_close(
-        synth_load(&model, 0.8, &t),
-        0.8,
-        "synth load when not shifting",
-    );
-    let shifting = GearModel {
-        rpm: 0.5,
-        gear: 1,
-        shift_cooldown: 0.3,
-    };
-    assert_close(
-        synth_load(&shifting, 0.8, &t),
-        0.0,
-        "synth load is cut at the start of a shift",
-    );
-    let settled = GearModel {
-        rpm: 0.5,
-        gear: 1,
-        shift_cooldown: 0.2,
-    };
-    assert_close(
-        synth_load(&settled, 0.8, &t),
-        0.8,
-        "synth load returns once the cut window ends",
-    );
-
-    // Synth gain target: remap(absSpeed + load * 0.5, 0, 1.5, 0.06, 0.3), time constant 0.08.
-    assert_close(synth_gain_target(0.0, 0.0, &t), 0.06, "synth gain at rest");
-    assert_close(
-        synth_gain_target(1.0, 1.0, &t),
-        0.3,
-        "synth gain at full speed and throttle",
-    );
-    assert_close(
-        synth_gain_target(0.5, 0.5, &t),
-        0.18,
-        "synth gain at half speed and throttle",
-    );
-    assert_close(
-        synth_gain_step(0.06, 0.3, 0.08, &t),
-        0.06 + 0.24 * 0.632_120_6,
-        "synth gain exponential step",
     );
 }

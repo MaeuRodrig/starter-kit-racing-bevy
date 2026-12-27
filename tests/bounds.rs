@@ -5,10 +5,9 @@
 
 use std::path::Path;
 
-use bevy::prelude::*;
-
 use starter_kit_racing::config::Tuning;
-use starter_kit_racing::scene_assets::{VEHICLE_ROOT_SCALE, model_path};
+use starter_kit_racing::gfx::assets::{VEHICLE_ROOT_SCALE, model_path};
+use starter_kit_racing::math::Vec3;
 
 /// Minimal JSON value for reading the glTF JSON chunk.
 #[derive(Debug, Clone)]
