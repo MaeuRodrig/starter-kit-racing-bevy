@@ -6,6 +6,15 @@ a standalone **rapier3d 0.36.1** physics backend behind a thin seam in `src/phys
 The earlier Bevy implementation stays as the historical record in `docs/bevy-port-plan.md`;
 the migration that replaced it (slices R0–R9) is `docs/macroquad-port-plan.md`.
 
+- Arcade-like vehicle controls
+- Smoke effect
+- GridMap based track creation
+- 3D Models & sounds _(CC0 licensed)_
+
+### Screenshot
+
+<p align="center"><img src="img/screenshot.webp"/></p>
+
 based on:
 - A Godot 4 [Kenney's Starter Kit Racing](https://github.com/KenneyNL/Starter-Kit-Racing).
 - A JavaScript/Three.js port [MrDoob's Starter Kit Racing](https://mrdoob.github.io/Starter-Kit-Racing/)
